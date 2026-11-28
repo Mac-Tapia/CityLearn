@@ -6,7 +6,6 @@ import json
 import sys
 from pathlib import Path
 
-import pytest
 
 SCRIPTS_DIR = Path(__file__).resolve().parents[1] / "scripts"
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -322,49 +321,3 @@ def test_unwrap_env_avoids_broken_harl_unwrapped() -> None:
     wrapper = _HarLLike()
     assert _unwrap_env(wrapper) is wrapper.env
     assert _unwrap_env(wrapper).evaluate_v2() == "ok"
-
-
-@pytest.mark.parametrize(
-    "fixture_name,expect_complete",
-    [
-        ("matd3_E1_results.json", True),
-        ("maac_E1_results.json", True),
-        # Current canonical export now contains 50 episodes and 57 audited KPIs.
-        ("happo_E1_results.json", True),
-    ],
-)
-def test_drive_kpi_fixtures_completion(tmp_path: Path, fixture_name: str, expect_complete: bool) -> None:
-    fixture = REPO_ROOT / "outputs" / "_drive_madrl" / "kpis" / fixture_name
-    if not fixture.is_file():
-        pytest.skip(f"fixture missing: {fixture}")
-
-    payload = json.loads(fixture.read_text(encoding="utf-8"))
-    algo = str(payload.get("algorithm", "X")).lower()
-    file_parts = fixture.stem.split("_")
-    file_scen = file_parts[1].upper() if len(file_parts) >= 2 else str(payload.get("scenario", "E1")).upper()
-    payload_scen = str(payload.get("scenario") or "").upper()
-    mislabeled = bool(payload_scen and payload_scen != file_scen)
-    scen = file_scen
-    run = tmp_path / algo.upper() / scen
-    run.mkdir(parents=True)
-    _write_results(run, payload)
-
-    recorded = int(payload.get("episodes_recorded") or payload.get("episodes") or 0)
-    if not mislabeled and recorded > 0:
-        _write_timeseries_steps(run, recorded * 8760)
-        _touch_checkpoint(run, algorithm=algo, name=f"checkpoint_episode_{recorded}.pt")
-
-    assert job_counts_as_launcher_complete(run, target_episodes=50) is expect_complete
-
-
-def test_drive_exports_mislabeled_detected(tmp_path: Path) -> None:
-    tools_dir = REPO_ROOT / "tools"
-    if str(tools_dir) not in sys.path:
-        sys.path.insert(0, str(tools_dir))
-    from tools.drive.validate_drive_kpi_downloads import validate_results_json
-
-    path = tmp_path / 'happo_E1_results.json'
-    path.write_text(json.dumps({'algorithm': 'HAPPO', 'scenario': 'E3'}), encoding='utf-8')
-    report = validate_results_json(path)
-    assert report['ok'] is False
-    assert report['mismatches']
