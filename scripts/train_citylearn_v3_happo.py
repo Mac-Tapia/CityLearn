@@ -83,6 +83,21 @@ def parse_args():
     return parser.parse_args()
 
 
+def apply_real_action_masks(runner, action_map, agents):
+    """Give every HAPPO actor the mask of its real equipment; returns the real count per agent."""
+    actors = list(getattr(runner, "actor", []) or [])
+    if len(actors) != len(agents):
+        raise ValueError(f"HAPPO has {len(actors)} actors for {len(agents)} agents")
+    counts = {}
+    for actor, agent in zip(actors, agents):
+        mask = [0.0 if output["inert"] else 1.0 for output in action_map[agent]]
+        if not any(mask):
+            raise ValueError(f"{agent}: no real action dimension")
+        actor.set_real_action_mask(mask)
+        counts[agent] = int(sum(mask))
+    return counts
+
+
 def main() -> int:
     args = parse_args()
     ensure_project_paths()
@@ -299,10 +314,16 @@ def main() -> int:
         normalize_observations=args.normalize_observations,
         action_grid=int(getattr(args, "action_grid_levels", 0) or 0),
     ).adapter
+    # Joint PPO ratio of the real action (author action_aggregation 'prod'): the padded
+    # outputs of every agent drive no equipment (D03) and are left out of its ratio.
+    action_map = map_adapter.continuous_action_map()
+    real_action_dimensions = apply_real_action_masks(runner, action_map, list(map_adapter.agents))
     report = citylearn_v3_training_report(None)
     artifacts = {}
     hyperparameters = {
-        "continuous_action_map": map_adapter.continuous_action_map(),
+        "continuous_action_map": action_map,
+        "importance_ratio_dimensions": "real_equipment_only",
+        "real_action_dimensions": real_action_dimensions,
         "episodes": configured_episodes,
         "num_env_steps": configured_num_env_steps,
         "episode_length": args.episode_time_steps,
