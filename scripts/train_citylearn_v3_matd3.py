@@ -46,11 +46,15 @@ def parse_args():
     parser.add_argument("--batch-size", default=256, type=int)
     parser.add_argument("--buffer-size", default=500, type=int)
     parser.add_argument("--hidden-size", default=256, type=int)
-    parser.add_argument("--lr", default=3.0e-4, type=float)
-    parser.add_argument("--max-grad-norm", default=1.0, type=float)
+    parser.add_argument("--lr", default=5.0e-4, type=float,
+                        help="Author default, external/off-policy/offpolicy/config.py --lr.")
+    parser.add_argument("--max-grad-norm", default=10.0, type=float,
+                        help="Author default, external/off-policy/offpolicy/config.py --max_grad_norm.")
     parser.add_argument("--gamma", default=0.9999, type=float,
                         help="Discount factor. Use 0.9999 for year-long (8760-step) episodes.")
-    parser.add_argument("--train-interval", default=1, type=int)
+    parser.add_argument("--train-interval", default=100, type=int,
+                        help="Env steps between actor/critic updates; author default 100 "
+                             "(external/off-policy/offpolicy/config.py --train_interval).")
     parser.add_argument(
         "--checkpoint-interval-steps",
         default=0,
@@ -61,7 +65,8 @@ def parse_args():
             "episode instead of the whole one. Clamped to the episode length."
         ),
     )
-    parser.add_argument("--num-random-episodes", default=1, type=int)
+    parser.add_argument("--num-random-episodes", default=5, type=int,
+                        help="Random warm-up episodes; author default 5 (offpolicy/config.py).")
     parser.add_argument("--torch-threads", default=1, type=int)
     parser.add_argument("--live-heartbeat-seconds", default=30, type=int)
     parser.add_argument("--cuda", action="store_true")

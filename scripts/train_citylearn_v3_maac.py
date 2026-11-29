@@ -34,6 +34,14 @@ from citylearn_v3_training_common import (
 )
 
 
+def _parse_bool(value: str) -> bool:
+    """'true'/'false' (any case) from a fixed campaign flag; anything else is refused."""
+    lowered = str(value).strip().lower()
+    if lowered not in {"true", "false"}:
+        raise argparse.ArgumentTypeError(f"expected true or false, got {value!r}")
+    return lowered == "true"
+
+
 def parse_args():
     parser = argparse.ArgumentParser(description=__doc__)
     add_common_citylearn_args(parser)
@@ -57,12 +65,16 @@ def parse_args():
     parser.add_argument("--num-updates", default=1, type=int)
     parser.add_argument("--hidden-size", default=256, type=int)
     parser.add_argument("--attend-heads", default=4, type=int)
-    parser.add_argument("--pi-lr", default=3e-4, type=float)
+    parser.add_argument("--pi-lr", default=1e-3, type=float,
+                        help="Author default, external/MAAC/main.py --pi_lr.")
     parser.add_argument("--q-lr", default=1e-3, type=float)
     parser.add_argument("--tau", default=1e-3, type=float)
     parser.add_argument("--gamma", default=0.9999, type=float,
                         help="Discount factor. Use 0.9999 for year-long (8760-step) episodes.")
-    parser.add_argument("--reward-scale", default=10.0, type=float)
+    parser.add_argument("--reward-scale", default=100.0, type=float,
+                        help="Author default, external/MAAC/main.py --reward_scale (entropy weight 1/scale).")
+    parser.add_argument("--norm-rews", default=True, type=_parse_bool,
+                        help="Standardize sampled rewards (author: ReplayBuffer.sample default norm_rews=True).")
     parser.add_argument("--torch-threads", default=1, type=int)
     parser.add_argument("--live-heartbeat-seconds", default=30, type=int)
     parser.add_argument(
@@ -286,6 +298,7 @@ def main() -> int:
         "tau": args.tau,
         "gamma": args.gamma,
         "reward_scale": args.reward_scale,
+        "norm_rews": args.norm_rews,
         "torch_threads": args.torch_threads,
         "live_progress_interval": args.live_progress_interval,
         "live_heartbeat_seconds": args.live_heartbeat_seconds,
@@ -342,7 +355,7 @@ def main() -> int:
                     if len(replay_buffer) >= args.batch_size and (t % args.steps_per_update) < env.num_envs:
                         model.prep_training(device="gpu" if use_gpu else "cpu")
                         for _ in range(args.num_updates):
-                            sample = replay_buffer.sample(args.batch_size, to_gpu=use_gpu, norm_rews=False)
+                            sample = replay_buffer.sample(args.batch_size, to_gpu=use_gpu, norm_rews=args.norm_rews)
                             model.update_critic(sample, logger=logger)
                             model.update_policies(sample, logger=logger)
                             model.update_all_targets()

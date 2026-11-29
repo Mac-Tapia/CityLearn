@@ -75,10 +75,12 @@ def parse_args():
             "auto tries CUDA and falls back to CPU on OOM."
         ),
     )
-    parser.add_argument("--actor-lr", default=3.0e-4, type=float)
+    parser.add_argument("--actor-lr", default=5.0e-4, type=float,
+                        help="Author default, external/MARL/src/common/arguments.py actor_lr.")
     parser.add_argument("--critic-lr", default=5.0e-4, type=float)
     parser.add_argument("--alpha-lr", default=3.0e-4, type=float)
-    parser.add_argument("--grad-norm-clip", default=1.0, type=float)
+    parser.add_argument("--grad-norm-clip", default=10.0, type=float,
+                        help="Author default, external/MARL/src/common/arguments.py grad_norm_clip.")
     parser.add_argument("--rnn-hidden-dim", default=256, type=int)
     parser.add_argument("--qmix-hidden-dim", default=None, type=int,
                         help="Default: rnn_hidden_dim // 2 (author ratio rnn 64 / qmix 32).")

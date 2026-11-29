@@ -62,14 +62,17 @@ def parse_args():
                         help="Critic epochs per update. Higher = more GPU work + sample efficiency.")
     parser.add_argument("--log-interval", default=1, type=int)
     parser.add_argument("--eval-interval", default=1, type=int)
-    parser.add_argument("--actor-lr", default=1.0e-4, type=float)
+    parser.add_argument("--actor-lr", default=5.0e-4, type=float,
+                        help="Author default, external/HARL/harl/configs/algos_cfgs/happo.yaml model.lr.")
     parser.add_argument("--critic-lr", default=5.0e-4, type=float)
-    parser.add_argument("--max-grad-norm", default=1.0, type=float)
+    parser.add_argument("--max-grad-norm", default=10.0, type=float,
+                        help="Author default, happo.yaml algo.max_grad_norm.")
     parser.add_argument("--gamma", default=0.9999, type=float,
                         help="Discount factor. Use 0.9999 for year-long (8760-step) episodes.")
     parser.add_argument("--use-recurrent-policy", action="store_true",
                         help="Enable GRU recurrent policy in HARL for temporal sequence learning.")
-    parser.add_argument("--action-aggregation", default="mean", choices=("mean", "prod"))
+    parser.add_argument("--action-aggregation", default="prod", choices=("mean", "prod"),
+                        help="Author default prod (happo.yaml algo.action_aggregation): joint PPO ratio.")
     parser.add_argument("--cuda", action="store_true")
     parser.add_argument("--exp-name", default="citylearn_v3_happo")
     parser.add_argument(
