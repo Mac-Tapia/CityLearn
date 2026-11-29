@@ -387,3 +387,87 @@ def install_masac_runtime_optimizations() -> dict[str, Any]:
         ],
     }
 
+
+
+# --- Sequence replay (SPEC-015 D-M3-11, factura_v16, owner 2026-11-29) ---------------------------------------------
+#
+# The author runner (external/MARL/src/runner_msac.py:68) trains the QMIX critic and the actor on
+# min(stored, critic_batch_size=32) WHOLE episodes. It was written for SMAC, whose episodes last
+# ~60-150 steps; a CityLearn episode lasts 8760. Measured on iquitos_v6_trial13 (RTX 4060, torch
+# 2.8, rnn 128), the update reserves 1.04e-3 GiB of CUDA memory per episode-step: 10 episodes
+# need ~80 GiB and 32 need ~258 GiB, beyond any single GPU. The update therefore runs on fixed
+# windows of the stored episodes, the recurrent-replay rule of R2D2 (Kapturowski et al., ICLR 2019)
+# and of DRQN's random updates (Hausknecht and Stone, 2015): each of the ``batch_size`` windows
+# trains ``length`` consecutive steps after a ``burn_in`` of earlier steps that only warms the GRU
+# hidden state (zero state at the window start; at the start of an episode the zero state is the
+# true one, so no burn-in is needed there). Burn-in and padding are marked ``padded`` and are out
+# of every loss (the learner's mask is 1 - padded). Truncated backpropagation through time
+# (Williams and Peng, 1990) over ``burn_in + length`` steps.
+
+def sequence_windows(buffers: dict, current_size: int, batch_size: int, *, length: int, burn_in: int,
+                     episode_limit: int, rng=None) -> dict:
+    """``batch_size`` windows of ``burn_in + length`` steps from the stored episodes.
+
+    The first trained step ``u`` is uniform over [0, episode_limit - length]; the window starts at
+    max(0, u - burn_in). A window shorter than ``burn_in + length`` (near the start of an episode)
+    is completed by repeating its last step, marked padded. Episodes are drawn with replacement.
+    """
+    import numpy as np
+
+    rng = np.random if rng is None else rng
+    length, burn_in, episode_limit = int(length), int(burn_in), int(episode_limit)
+    if not (0 < length <= episode_limit) or burn_in < 0 or int(current_size) < 1:
+        raise ValueError(f"invalid sequence replay: length={length} burn_in={burn_in} "
+                         f"episode_limit={episode_limit} stored={current_size}")
+    width = burn_in + length
+    episodes = rng.randint(0, int(current_size), int(batch_size))
+    first = rng.randint(0, episode_limit - length + 1, int(batch_size))
+    per_step = [key for key, value in buffers.items() if value.ndim >= 2 and value.shape[1] == episode_limit]
+    out = {key: np.empty((int(batch_size), width) + buffers[key].shape[2:], dtype=buffers[key].dtype)
+           for key in per_step}
+    for key, value in buffers.items():
+        if key not in out:
+            out[key] = value[episodes]
+    for row, (episode, u) in enumerate(zip(episodes, first)):
+        start = max(0, int(u) - burn_in)
+        stop = int(u) + length
+        n = stop - start
+        for key in per_step:
+            out[key][row, :n] = buffers[key][episode, start:stop]
+            if n < width:
+                out[key][row, n:] = buffers[key][episode, stop - 1]
+        out["padded"][row, :int(u) - start] = 1.0
+        if n < width:
+            out["padded"][row, n:] = 1.0
+            out["terminated"][row, n:] = 0.0
+    return out
+
+
+def install_sequence_replay(runner: Any, *, length: int, burn_in: int, batch_size: int) -> dict[str, Any]:
+    """Make ``runner`` train on sequence windows instead of whole episodes (instance patch only)."""
+    buffer = runner.actor_critic_buffer
+    learner = runner.qmix_pg_learner
+    episode_limit = int(runner.args.episode_limit)
+    width = int(burn_in) + int(length)
+
+    def sample(_requested):
+        # The author asks for min(stored, critic_batch_size) episodes; a window batch is always
+        # ``batch_size`` windows, drawn with replacement from the stored episodes.
+        return sequence_windows(buffer.buffers, buffer.current_size, batch_size, length=length,
+                                burn_in=burn_in, episode_limit=episode_limit)
+
+    train_critic, train_actor = learner.train_critic, learner.train_actor
+
+    def critic(batch, _max_episode_len, train_step, epsilon=None):
+        return train_critic(batch, width, train_step, epsilon)
+
+    def actor(batch, _max_episode_len, actor_sample_times=None):
+        return train_actor(batch, width, actor_sample_times)
+
+    buffer.sample = sample
+    learner.train_critic = critic
+    learner.train_actor = actor
+    return {"enabled": True, "rule": "R2D2 zero-state burn-in windows (Kapturowski et al. 2019)",
+            "sequence_length": int(length), "burn_in": int(burn_in), "window": width,
+            "windows_per_update": int(batch_size), "episode_limit": episode_limit,
+            "trained_transitions_per_update": int(batch_size)*int(length)}

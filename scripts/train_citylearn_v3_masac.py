@@ -65,6 +65,17 @@ def parse_args():
         help="Episodes sampled per QMIX critic update (author default 32 episodes, not transitions).",
     )
     parser.add_argument("--critic-train-steps", default=1, type=int)
+    parser.add_argument(
+        "--sequence-length",
+        default=0,
+        type=int,
+        help=(
+            "Train the critic and the actor on windows of this many steps (R2D2 sequence replay) instead of "
+            "whole episodes; 0 keeps the author's whole-episode batches (masac_runtime_optimizations.py)."
+        ),
+    )
+    parser.add_argument("--sequence-burn-in", default=0, type=int,
+                        help="Steps before each window that only warm the GRU hidden state (out of the loss).")
     parser.add_argument("--actor-sample-times", default=5, type=int)
     parser.add_argument(
         "--masac-preload-batch-device",
@@ -200,7 +211,15 @@ def estimate_masac_critic_gpu_gib(
         + 2 * (n_agents * qmix_hidden_dim + qmix_hidden_dim + 2 * hyper_hidden_dim)
     )
     floats = int(batch_episodes) * int(episode_limit) * per_step
-    return 2.0 * floats * 4 / float(1024**3)
+    return MASAC_CRITIC_GPU_CALIBRATION * 2.0 * floats * 4 / float(1024**3)
+
+
+# SPEC-015 D-M3-11/D-M3-13. Measured 2026-11-29 (factura_v16) on iquitos_v6_trial13, rnn 128, torch 2.8 (RTX 4060): the peak CUDA
+# memory the caching allocator reserved for MASAC (critic and actor updates, the batch preloaded on the
+# GPU by masac_runtime_optimizations) was 2.293 GiB for 2 episodes x 1095 steps and 4.549 GiB for 2 x 2190,
+# against 0.52 and 1.04 GiB from the formula above: 4.41 and 4.37 times. Linear in episodes x steps with
+# no fixed part (2.293 x 2 = 4.586 ~ 4.549). The larger ratio is kept so the estimate covers both.
+MASAC_CRITIC_GPU_CALIBRATION = 4.41
 
 
 def check_masac_capacity(*, replay_gib: float, available_ram_gib, critic_gpu_gib: float, free_vram_gib) -> None:
@@ -347,9 +366,21 @@ def main() -> int:
         obs_shape=backend_args.obs_shape,
         state_shape=backend_args.state_shape,
     )
+    if int(args.sequence_length) < 0 or int(args.sequence_burn_in) < 0:
+        raise SystemExit(f"[masac] invalid --sequence-length {args.sequence_length} / --sequence-burn-in "
+                         f"{args.sequence_burn_in}")
+    # SPEC-015 D-M3-11: only an episode longer than the window is cut into windows; a shorter one keeps the
+    # author's update on min(stored, critic_batch_size) whole episodes (its zero state is the true one).
+    episode_limit = int(backend_args.episode_limit)
+    windowed = 0 < int(args.sequence_length) < episode_limit
+    sequence_length = int(args.sequence_length) if windowed else 0
+    sequence_burn_in = min(int(args.sequence_burn_in), episode_limit - sequence_length) if windowed else 0
+    sequence_window = sequence_length + sequence_burn_in if windowed else 0
     estimated_critic_gpu_gib = estimate_masac_critic_gpu_gib(
-        batch_episodes=min(backend_args.critic_batch_size, backend_args.buffer_size),
-        episode_limit=backend_args.episode_limit,
+        # Sequence replay: always critic_batch_size windows of burn-in + length steps.
+        batch_episodes=(backend_args.critic_batch_size if sequence_window
+                        else min(backend_args.critic_batch_size, backend_args.buffer_size)),
+        episode_limit=sequence_window or backend_args.episode_limit,
         n_agents=backend_args.n_agents,
         obs_shape=backend_args.obs_shape,
         n_actions=backend_args.n_actions,
@@ -400,6 +431,11 @@ def main() -> int:
         "capacity_notes": capacity["notes"],
         "critic_batch_size": backend_args.critic_batch_size,
         "critic_train_steps": backend_args.critic_train_steps,
+        "sequence_length_requested": int(args.sequence_length),
+        "sequence_burn_in_requested": int(args.sequence_burn_in),
+        "sequence_length": sequence_length,
+        "sequence_burn_in": sequence_burn_in,
+        "critic_gpu_calibration": MASAC_CRITIC_GPU_CALIBRATION,
         "actor_sample_times": backend_args.actor_sample_times,
         "masac_preload_batch_device": backend_args.citylearn_preload_batch_device,
         "masac_backend_optimization": masac_backend_optimization,
@@ -432,6 +468,12 @@ def main() -> int:
     try:
         runner = Runner(env, backend_args)
         learner = getattr(runner, "qmix_pg_learner", None)
+        if sequence_window:
+            from masac_runtime_optimizations import install_sequence_replay
+            hyperparameters["sequence_replay"] = install_sequence_replay(
+                runner, length=sequence_length, burn_in=sequence_burn_in,
+                batch_size=int(backend_args.critic_batch_size))
+            print(f"[masac] sequence replay: {hyperparameters['sequence_replay']}", flush=True)
         masac_optimizer_specs = [
             {
                 "owner": "masac_policy",
