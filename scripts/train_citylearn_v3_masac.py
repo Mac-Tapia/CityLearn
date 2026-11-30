@@ -231,6 +231,26 @@ def estimate_replay_buffer_gib(
     return bytes_required / float(1024**3)
 
 
+def estimate_compact_replay_buffer_gib(
+    *,
+    buffer_size: int,
+    episode_limit: int,
+    n_agents: int,
+    n_actions: int,
+    obs_shape: int,
+    state_shape: int,
+    action_branches: int,
+) -> float:
+    """The replay of install_compact_replay (SPEC-015 D-M3-15): real fields float32, the rest uint8."""
+
+    float32_elements = 2 * n_agents * obs_shape + 2 * state_shape + 1          # o, o_next, s, s_next, r
+    uint8_elements = (n_agents * int(action_branches)                         # u
+                      + 3 * n_agents * n_actions                              # avail_u, avail_u_next, u_onehot
+                      + 2)                                                    # padded, terminated
+    bytes_required = int(buffer_size) * int(episode_limit) * (4 * float32_elements + uint8_elements)
+    return bytes_required / float(1024**3)
+
+
 def resolve_masac_capacity(
     *,
     episode_limit: int,
@@ -472,13 +492,16 @@ def main() -> int:
     backend_args.buffer_size = capacity["buffer_size"]
     backend_args.gamma = float(args.gamma)
     backend_args.use_rnn = bool(args.use_recurrent_policy)
-    estimated_replay_buffer_gib = estimate_replay_buffer_gib(
+    # SPEC-015 D-M3-15: the replay is stored compact (install_compact_replay), so the guard sizes that storage.
+    branches = getattr(backend_args, "action_branches", None)
+    estimated_replay_buffer_gib = estimate_compact_replay_buffer_gib(
         buffer_size=backend_args.buffer_size,
         episode_limit=backend_args.episode_limit,
         n_agents=backend_args.n_agents,
         n_actions=backend_args.n_actions,
         obs_shape=backend_args.obs_shape,
         state_shape=backend_args.state_shape,
+        action_branches=int(branches[0]) if branches else 1,
     )
     if int(args.sequence_length) < 0 or int(args.sequence_burn_in) < 0:
         raise SystemExit(f"[masac] invalid --sequence-length {args.sequence_length} / --sequence-burn-in "
@@ -609,6 +632,11 @@ def main() -> int:
     try:
         runner = Runner(env, backend_args)
         learner = getattr(runner, "qmix_pg_learner", None)
+        # SPEC-015 D-M3-15: float32/uint8 replay storage, bit-identical batches, before anything is stored.
+        from masac_runtime_optimizations import install_compact_replay
+        hyperparameters["compact_replay"] = install_compact_replay(runner.actor_critic_buffer)
+        print(f"[masac] compact replay: {hyperparameters['compact_replay']['allocated_gib']:.2f} GiB "
+              f"(author float64 {hyperparameters['compact_replay']['allocated_gib_author_float64']:.2f})", flush=True)
         if sequence_window:
             from masac_runtime_optimizations import install_sequence_replay
             hyperparameters["sequence_replay"] = install_sequence_replay(

@@ -473,6 +473,55 @@ def install_sequence_replay(runner: Any, *, length: int, burn_in: int, batch_siz
             "trained_transitions_per_update": int(batch_size)*int(length)}
 
 
+# --- Compact replay storage (SPEC-015 D-M3-15, factura_v18, owner 2026-11-30) --------------------------------------
+#
+# The author's ReplayBuffer (external/MARL/src/common/replay_buffer.py) allocates every field with np.empty, i.e.
+# float64, and the learner converts each sampled batch to float32 (``u`` to int64) before it reaches a network
+# (``_prepare_batch`` above). Storing the real-valued fields as float32 performs the same IEEE round-to-nearest
+# cast at storage instead of at sampling, and the 0/1 masks, one-hots, flags and action levels are exact in
+# uint8, so every tensor the learner sees is bit-identical while the replay takes about a fifth of the RAM.
+# The buffer's size, ring semantics and sampling are the author's.
+
+COMPACT_FLOAT_FIELDS = ("o", "o_next", "s", "s_next", "r")
+COMPACT_UINT8_FIELDS = ("u", "avail_u", "avail_u_next", "u_onehot", "padded", "terminated")
+
+
+def install_compact_replay(buffer: Any) -> dict[str, Any]:
+    """Re-allocate an EMPTY author ReplayBuffer with float32 and uint8 fields (instance patch only).
+
+    ``store_episode`` is wrapped so a value a uint8 field cannot hold exactly (a non-integer, negative or above
+    255) fails loudly instead of being truncated by numpy's assignment cast.
+    """
+    import numpy as np
+
+    if int(buffer.current_size) != 0 or int(buffer.current_idx) != 0:
+        raise ValueError("the compact replay must be installed on an empty buffer")
+    known = set(COMPACT_FLOAT_FIELDS) | set(COMPACT_UINT8_FIELDS)
+    unknown = sorted(set(buffer.buffers) - known)
+    if unknown:
+        raise ValueError(f"compact replay has no storage rule for {unknown}")
+    before = sum(int(value.nbytes) for value in buffer.buffers.values())
+    for key, value in list(buffer.buffers.items()):
+        dtype = np.float32 if key in COMPACT_FLOAT_FIELDS else np.uint8
+        buffer.buffers[key] = np.empty(value.shape, dtype=dtype)
+    after = sum(int(value.nbytes) for value in buffer.buffers.values())
+    store = buffer.store_episode
+
+    def store_episode(episode_batch):
+        for key in COMPACT_UINT8_FIELDS:
+            if key in episode_batch:
+                value = np.asarray(episode_batch[key])
+                narrow = value.astype(np.uint8)
+                if not np.array_equal(narrow, value):
+                    raise ValueError(f"replay field {key!r} holds values uint8 cannot store exactly")
+        return store(episode_batch)
+
+    buffer.store_episode = store_episode
+    return {"enabled": True, "float32": list(COMPACT_FLOAT_FIELDS), "uint8": list(COMPACT_UINT8_FIELDS),
+            "allocated_gib_author_float64": before/float(1024**3), "allocated_gib": after/float(1024**3),
+            "rule": "float32 storage = the learner's own float32 cast; masks, one-hots, flags and levels exact in uint8"}
+
+
 # --- Exact resume at episode boundaries (SPEC-015 D-M3-14, factura_v17, owner 2026-11-29) ---------------------------
 #
 # The author loop (external/MARL/src/runner_msac.py Runner.run) keeps train_steps and epsilon as locals, so an
