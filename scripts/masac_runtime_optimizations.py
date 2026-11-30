@@ -471,3 +471,221 @@ def install_sequence_replay(runner: Any, *, length: int, burn_in: int, batch_siz
             "sequence_length": int(length), "burn_in": int(burn_in), "window": width,
             "windows_per_update": int(batch_size), "episode_limit": episode_limit,
             "trained_transitions_per_update": int(batch_size)*int(length)}
+
+
+# --- Exact resume at episode boundaries (SPEC-015 D-M3-14, factura_v17, owner 2026-11-29) ---------------------------
+#
+# The author loop (external/MARL/src/runner_msac.py Runner.run) keeps train_steps and epsilon as locals, so an
+# interrupted attempt could not continue it. ``run_masac_epochs`` is the same loop, statement for statement,
+# started at any epoch with the counters it had there and calling ``on_epoch_end`` after each epoch's updates,
+# where the launcher writes its episode checkpoint (CityLearn/scripts/episode_resume.py).
+
+def run_masac_epochs(runner: Any, num: int, *, start_epoch: int = 0, train_steps: int = 0, epsilon=None,
+                     on_epoch_end=None):
+    """``Runner.run(num)`` from ``start_epoch`` with the given counters; returns (train_steps, epsilon)."""
+    import numpy as np
+
+    args = runner.args
+    if args.alg.find('coma') > -1 or args.alg.find('central_v') > -1 or args.alg.find('reinforce') > -1:
+        raise ValueError(f"run_masac_epochs replicates the off-policy branch only, not {args.alg}")
+    epsilon = args.epsilon if epsilon is None else epsilon
+    for epoch in range(int(start_epoch), int(args.n_epoch)):
+        print('Run {}, train epoch {}'.format(num, epoch))
+        if epoch % args.evaluate_cycle == 0 and epoch != 0:
+            win_rate, episode_reward = runner.evaluate()
+            runner.win_rates.append(win_rate)
+            runner.episode_rewards.append(episode_reward)
+            runner.plt(num)
+        episodes = []
+        if args.epsilon_anneal_scale == 'epoch':
+            epsilon = epsilon - args.anneal_epsilon if epsilon > args.min_epsilon else epsilon
+        for episode_idx in range(args.n_episodes):
+            episode, _, _ = runner.rolloutWorker.generate_episode(episode_idx, evaluate=False, epsilon=epsilon)
+            episodes.append(episode)
+        episode_batch = episodes[0]
+        episodes.pop(0)
+        for episode in episodes:
+            for key in episode_batch.keys():
+                episode_batch[key] = np.concatenate((episode_batch[key], episode[key]), axis=0)
+        runner.actor_critic_buffer.store_episode(episode_batch)
+        for _train_step in range(args.critic_train_steps):
+            mini_batch = runner.actor_critic_buffer.sample(
+                min(runner.actor_critic_buffer.current_size, args.critic_batch_size))
+            runner.qmix_pg_learner.train_critic(mini_batch, args.episode_limit, train_steps)
+            train_steps += 1
+            runner.qmix_pg_learner.train_actor(mini_batch, args.episode_limit, args.actor_sample_times)
+        if on_epoch_end is not None:
+            on_epoch_end(epoch + 1, train_steps, epsilon, episode_batch)
+    runner.plt(num)
+    return train_steps, epsilon
+
+
+def _onehot_from_u(u, n_actions: int, branches: tuple) -> Any:
+    """u_onehot exactly as external/MARL/src/common/rollout.py builds it: one 1 per branch at k*L + level."""
+    import numpy as np
+
+    k, l = int(branches[0]), int(branches[1])
+    onehot = np.zeros(u.shape[:-1] + (int(n_actions),))
+    levels = np.asarray(u, dtype=np.int64)[..., :k]
+    for branch in range(levels.shape[-1]):
+        np.put_along_axis(onehot, branch*l + levels[..., branch:branch + 1], 1.0, axis=-1)
+    return onehot
+
+
+def _smallest_exact(value) -> Any:
+    """The narrowest dtype that holds every value exactly (uint8 for small integers, float32 when the round trip
+    is exact); the caller still checks the reconstruction against the buffer row."""
+    import numpy as np
+
+    value = np.asarray(value)
+    if value.dtype.kind in "biuf" and value.size:
+        as_float = value.astype(np.float64)
+        if np.all(np.isfinite(as_float)) and np.all(as_float == np.round(as_float)) \
+                and as_float.min() >= 0 and as_float.max() <= 255:
+            return value.astype(np.uint8)
+        if value.dtype.kind == "f" and value.dtype.itemsize > 4:
+            narrow = value.astype(np.float32)
+            if np.array_equal(narrow.astype(value.dtype), value, equal_nan=True):
+                return narrow
+    return value
+
+
+def _encode_row(key: str, row, rows: dict, n_actions: int, branches: tuple):
+    """(arrays, rule) of one field of one episode; rule names how decode rebuilds it from the others."""
+    import numpy as np
+
+    shifted = {"o_next": "o", "s_next": "s", "avail_u_next": "avail_u"}
+    if key in shifted and rows.get(shifted[key]) is not None and row.shape[0] > 1:
+        return {f"{key}__last": _smallest_exact(row[-1:])}, f"shift:{shifted[key]}"
+    if key == "u_onehot" and rows.get("u") is not None:
+        return {}, "onehot:u"
+    if row.shape[0] > 1 and np.all(row == row[:1]):
+        return {f"{key}__row": _smallest_exact(row[:1])}, "repeat"
+    return {key: _smallest_exact(row)}, "full"
+
+
+def _decode_row(key: str, rule: str, arrays: dict, decoded: dict, length: int, n_actions: int, branches: tuple):
+    import numpy as np
+
+    if rule == "full":
+        return arrays[key]
+    if rule == "repeat":
+        return np.repeat(arrays[f"{key}__row"], length, axis=0)
+    if rule.startswith("shift:"):
+        base = decoded[rule.split(":", 1)[1]]
+        return np.concatenate([base[1:], arrays[f"{key}__last"].astype(base.dtype)], axis=0)
+    if rule == "onehot:u":
+        return _onehot_from_u(decoded["u"], n_actions, branches)
+    raise ValueError(f"unknown replay encoding {rule!r} for {key}")
+
+
+# Fields decoded first because others derive from them.
+_DECODE_ORDER = ("o", "s", "u", "avail_u")
+
+
+def _decode_chunk(arrays: dict, buffer: Any) -> dict:
+    """The full episode rows (T, ...) of a compact chunk."""
+    import json
+
+    import numpy as np
+
+    from common.action_branches import action_branches
+
+    layout = json.loads(str(arrays["__layout__"]))
+    length = int(layout["length"])
+    branches = action_branches(buffer.args)
+    order = [k for k in _DECODE_ORDER if k in layout["rules"]] + \
+        [k for k in layout["rules"] if k not in _DECODE_ORDER]
+    decoded = {}
+    for key in order:
+        decoded[key] = np.asarray(_decode_row(key, layout["rules"][key], arrays, decoded, length,
+                                              int(buffer.n_actions), branches))
+    return decoded
+
+
+def replay_chunk(buffer: Any, episode_batch: dict) -> dict:
+    """The replay entry ``store_episode`` just wrote, in a compact form that rebuilds it exactly.
+
+    Per-step duplicates are dropped (o_next/s_next/avail_u_next are o/s/avail_u shifted by one step plus their
+    last row; u_onehot is a function of u; a field equal at every step keeps one row) and each array takes the
+    narrowest dtype that holds its values exactly. Before returning, the chunk is decoded and compared with
+    the buffer row (np.array_equal at the buffer's float64); any field that does not rebuild exactly is stored
+    as the full buffer row instead.
+    """
+    import json
+
+    import numpy as np
+
+    from common.action_branches import action_branches
+
+    if set(episode_batch) != set(buffer.buffers):
+        raise ValueError(f"episode keys {sorted(episode_batch)} differ from the buffer {sorted(buffer.buffers)}")
+    if int(np.asarray(episode_batch["o"]).shape[0]) != 1:
+        raise ValueError("exact resume stores one episode per epoch (n_episodes = 1)")
+    idx = (int(buffer.current_idx) - 1) % int(buffer.size)
+    stored = {key: buffer.buffers[key][idx] for key in buffer.buffers}
+    rows = {key: np.asarray(value)[0] for key, value in episode_batch.items()}
+    branches = action_branches(buffer.args)
+    length = int(next(iter(stored.values())).shape[0])
+    arrays, rules = {}, {}
+    for key in sorted(rows):
+        part, rule = _encode_row(key, rows[key], rows, int(buffer.n_actions), branches)
+        if rows[key].dtype == object:
+            part, rule = {key: np.array(stored[key])}, "full"
+        arrays.update(part)
+        rules[key] = rule
+    for _attempt in range(len(rules) + 1):
+        arrays["__layout__"] = np.array(json.dumps({"length": length, "rules": rules}, sort_keys=True))
+        decoded = _decode_chunk(arrays, buffer)
+        wrong = [key for key in rules
+                 if not np.array_equal(decoded[key].astype(stored[key].dtype), stored[key], equal_nan=True)]
+        if not wrong:
+            return arrays
+        for key in wrong:   # fall back to the exact buffer row; fields derived from it are checked again
+            for name in [name for name in arrays if name == key or name.startswith(key + "__")]:
+                arrays.pop(name)
+            arrays[key] = np.array(stored[key])
+            rules[key] = "full"
+    raise ValueError(f"replay entry cannot be stored exactly: {wrong}")
+
+
+def rebuild_replay_buffer(buffer: Any, chunks: list, completed_episodes: int) -> dict:
+    """Re-insert the kept chunks so ``buffers``, ``current_idx`` and ``current_size`` equal the run's.
+
+    The storage index of every one of the ``completed_episodes`` insertions is replayed through the buffer's
+    own ``_get_storage_idx`` (ring semantics of external/MARL/src/common/replay_buffer.py); each kept chunk
+    is written into the slot its episode had. The kept chunks must be the last min(size, completed)
+    episodes, the only ones the buffer still holds. Chunks are released as they are written (peak RAM).
+    """
+    completed = int(completed_episodes)
+    expected = list(range(max(1, completed - int(buffer.size) + 1), completed + 1))
+    episodes = [int(c['episode']) for c in chunks]
+    if episodes != expected:
+        raise ValueError(f"replay chunks {episodes} are not the last {len(expected)} episodes {expected}")
+    if int(buffer.current_idx) != 0 or int(buffer.current_size) != 0:
+        raise ValueError("the replay buffer must be empty before it is rebuilt")
+    by_episode = {int(c['episode']): c for c in chunks}
+    chunks.clear()
+    for episode in range(1, completed + 1):
+        idx = buffer._get_storage_idx(inc=1)
+        entry = by_episode.pop(episode, None)
+        if entry is None:
+            continue
+        rows = _decode_chunk(entry.pop('arrays'), buffer)
+        if set(rows) != set(buffer.buffers):
+            raise ValueError(f"chunk of episode {episode} has keys {sorted(rows)}, buffer {sorted(buffer.buffers)}")
+        for key in list(rows):
+            buffer.buffers[key][idx] = rows.pop(key)
+    return {'current_idx': int(buffer.current_idx), 'current_size': int(buffer.current_size),
+            'episodes': expected}
+
+
+def replay_digest(buffer: Any) -> dict:
+    """sha256 of every array over the stored slots (the slots past current_size are unwritten memory)."""
+    import hashlib
+
+    import numpy as np
+
+    size = int(buffer.current_size)
+    return {key: hashlib.sha256(np.ascontiguousarray(value[:size]).tobytes()).hexdigest()
+            for key, value in sorted(buffer.buffers.items())}

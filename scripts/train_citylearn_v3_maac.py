@@ -11,6 +11,8 @@ import numpy as np
 import torch
 from torch.autograd import Variable
 
+import episode_resume
+import maac_exact_resume
 from checkpoint_state import restore_owner_training_state, save_owner_training_state
 from citylearn_v3_training_common import (
     CityLearnMAACVecEnv,
@@ -88,6 +90,16 @@ def parse_args():
         ),
     )
     parser.add_argument("--cuda", action="store_true")
+    parser.add_argument(
+        episode_resume.RESUME_FLAG,
+        dest="resume_exact",
+        action="store_true",
+        help=(
+            "SPEC-015 D-M3-14: continue from <output-dir>/resume/manifest.json with the exact state of the "
+            "last completed episode (fails closed without a verified checkpoint). The heuristic resume "
+            "from live_progress/checkpoints never runs with this flag."
+        ),
+    )
     return parser.parse_args()
 
 
@@ -170,14 +182,45 @@ def main() -> int:
     artifact_dirs = ensure_artifact_layout(output_dir)
 
     target_episodes = int(args.episodes)
-    resume_plan = discover_job_resume_plan(
-        output_dir,
-        algorithm="maac",
-        target_episodes=int(args.episodes),
-        episode_time_steps=args.episode_time_steps,
-        allow_resume=bool(getattr(args, "resume", True)),
-    )
-    if resume_plan.get("active"):
+    exact_checkpoint = None
+    if args.resume_exact:
+        # SPEC-015 D-M3-14: only a verified episode checkpoint resumes; the heuristic plan is never consulted.
+        exact_checkpoint = episode_resume.load_episode_checkpoint(output_dir, algorithm="MAAC")
+        if exact_checkpoint is None:
+            raise episode_resume.EpisodeResumeError(
+                f"{episode_resume.RESUME_FLAG} needs {episode_resume.resume_root(output_dir)}/"
+                f"{episode_resume.MANIFEST}; there is none"
+            )
+        exact_completed = int(exact_checkpoint["episode"])
+        resume_plan = {
+            "active": exact_completed > 0,
+            "mode": "exact",
+            "algorithm": "MAAC",
+            "target_episodes": target_episodes,
+            "completed_episodes": exact_completed,
+            "remaining_episodes": max(0, target_episodes - exact_completed),
+            "maac_checkpoint": None,
+            "maac_start_episode": exact_completed,
+            "note": "exact_resume_from_episode_checkpoint",
+            "checkpoint_saved_at": exact_checkpoint["manifest"].get("saved_at"),
+        }
+        args.episodes = int(resume_plan["remaining_episodes"])
+        print(
+            f"[maac] EXACT RESUME ep {exact_completed}/{target_episodes} -> {args.episodes} remaining",
+            flush=True,
+        )
+    else:
+        # A new or heuristically resumed attempt starts its own episode checkpoints: chunks of an earlier
+        # attempt would describe a buffer this one does not have.
+        episode_resume.clear_episode_checkpoints(output_dir)
+        resume_plan = discover_job_resume_plan(
+            output_dir,
+            algorithm="maac",
+            target_episodes=int(args.episodes),
+            episode_time_steps=args.episode_time_steps,
+            allow_resume=bool(getattr(args, "resume", True)),
+        )
+    if resume_plan.get("active") and not args.resume_exact:
         args.episodes = int(resume_plan["remaining_episodes"])
         print(
             f"[maac] RESUME ep {resume_plan['completed_episodes']}/{resume_plan['target_episodes']} "
@@ -274,6 +317,53 @@ def main() -> int:
     )
 
     t = 0
+    # Transitions pushed into the buffer over the whole attempt (slot = number % max_steps, see
+    # maac_exact_resume); with one environment it equals t.
+    replay_total = 0
+    maac_exact_resume.register_env_providers(episode_resume.register_state_provider, env)
+    exact_config = {
+        "buffer_max_steps": int(replay_buffer.max_steps),
+        "nagents": int(model.nagents),
+        "obs_dims": [int(space.shape[0]) for space in env.observation_space],
+        "action_sizes": [_action_size(space) for space in env.action_space],
+        "episode_time_steps": int(args.episode_time_steps),
+        "target_episodes": int(target_episodes),
+        "batch_size": int(args.batch_size),
+        "steps_per_update": int(args.steps_per_update),
+        "num_updates": int(args.num_updates),
+        "norm_rews": bool(args.norm_rews),
+        "seed": int(args.seed),
+        "scenario": str(args.scenario),
+        "num_envs": int(env.num_envs),
+    }
+    exact_resume_info = None
+    if exact_checkpoint is not None:
+        counters = dict(exact_checkpoint["counters"])
+        if counters.get("config") != exact_config:
+            raise episode_resume.EpisodeResumeError(
+                f"MAAC checkpoint config {counters.get('config')} differs from this attempt {exact_config}"
+            )
+        # Networks first, then optimizers, providers and (last) RNG; nothing below draws random numbers
+        # before the first env.reset of the remaining episodes.
+        restored_networks = maac_exact_resume.load_model_modules(model, exact_checkpoint["modules"])
+        common = episode_resume.restore_common(exact_checkpoint, _maac_optimizer_specs(model))
+        indices = maac_exact_resume.rebuild_replay_buffer(
+            replay_buffer, exact_checkpoint["replay_chunks"], total_transitions=int(counters["replay_total"])
+        )
+        if indices != {"filled_i": int(counters["filled_i"]), "curr_i": int(counters["curr_i"])}:
+            raise episode_resume.EpisodeResumeError(f"rebuilt buffer indices {indices} differ from {counters}")
+        t = int(counters["t"])
+        replay_total = int(counters["replay_total"])
+        model.niter = int(counters["niter"])
+        exact_resume_info = {**common, "networks": restored_networks, "buffer": indices, "t": t,
+                             "niter": model.niter}
+    # Width of each one-hot action block, so a chunk stores level indices (D-M3-9 grid: LEVELS per equipment;
+    # discrete modes: one block of the whole width).
+    replay_action_levels = None
+    if args.discrete_action_mode == "grid":
+        from citylearn.v3.action_grid import LEVELS as replay_action_levels
+    exact_checkpoints_enabled = True
+    exact_checkpoint_error = None
     report = citylearn_v3_training_report(None)
     artifacts = {}
     hyperparameters = {
@@ -314,6 +404,7 @@ def main() -> int:
         "training_state_resume": training_state_resume,
         "maac_start_episode": maac_start_episode,
         "target_episodes": target_episodes,
+        "exact_resume": exact_resume_info,
     }
     heartbeat_stop = None
     heartbeat_thread = None
@@ -335,6 +426,7 @@ def main() -> int:
             for episode in range(maac_start_episode, maac_start_episode + args.episodes):
                 obs = env.reset()
                 model.prep_rollouts(device="gpu" if use_gpu else "cpu")
+                episode_first_transition = replay_total
 
                 for _step in range(args.episode_time_steps):
                     torch_obs = [
@@ -349,6 +441,7 @@ def main() -> int:
                     env_actions = [[action[i] for action in agent_actions] for i in range(env.num_envs)]
                     next_obs, rewards, dones, infos = env.step(env_actions)
                     replay_buffer.push(obs, agent_actions, rewards, next_obs, dones)
+                    replay_total += int(obs.shape[0])
                     obs = next_obs
                     t += env.num_envs
 
@@ -382,6 +475,43 @@ def main() -> int:
                         f"[maac] episode checkpoint save failed (ep {episode + 1}): {ckpt_exc}",
                         flush=True,
                     )
+                # SPEC-015 D-M3-14: the exact state at this boundary, saved after the episode's series
+                # (flushed by the adapter at its last step) and model files, as the rewind expects.
+                if exact_checkpoints_enabled:
+                    try:
+                        episode_resume.save_episode_checkpoint(
+                            output_dir,
+                            algorithm="MAAC",
+                            episode=episode + 1,
+                            modules=maac_exact_resume.model_modules(model),
+                            optimizer_specs=_maac_optimizer_specs(model),
+                            counters={
+                                "episode": episode + 1,
+                                "t": t,
+                                "niter": int(model.niter),
+                                "replay_total": replay_total,
+                                "filled_i": int(replay_buffer.filled_i),
+                                "curr_i": int(replay_buffer.curr_i),
+                                "config": exact_config,
+                                # MAAC explores by sampling its categorical policies with the torch RNG
+                                # (explore=True); it has no epsilon or noise schedule to store.
+                                "exploration": "policy_sampling_torch_rng",
+                            },
+                            replay_chunk=maac_exact_resume.replay_chunk(
+                                replay_buffer, episode_first_transition, replay_total,
+                                action_levels=replay_action_levels,
+                            ),
+                            replay_keep_last=maac_exact_resume.replay_keep_last(
+                                replay_buffer.max_steps, args.episode_time_steps
+                            ),
+                        )
+                    except Exception as resume_exc:  # noqa: BLE001 - keep training; resume falls back to the last good manifest
+                        # The previous manifest stays valid (rewind cuts artifacts back to it); later
+                        # episodes are not checkpointed, since their chunks would leave this one out.
+                        exact_checkpoints_enabled = False
+                        exact_checkpoint_error = f"ep {episode + 1}: {type(resume_exc).__name__}: {resume_exc}"
+                        hyperparameters["exact_resume_checkpoint_error"] = exact_checkpoint_error
+                        print(f"[maac] exact-resume checkpoint failed ({exact_checkpoint_error})", flush=True)
                 last_ckpt_time = time.monotonic()
         except Exception as exc:  # noqa: BLE001 - salvage on any training failure
             run_error = exc

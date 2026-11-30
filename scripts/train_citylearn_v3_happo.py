@@ -11,6 +11,16 @@ from pathlib import Path
 import torch
 
 from checkpoint_state import restore_owner_training_state, wrap_save_with_training_state
+from episode_resume import EpisodeResumeError
+from happo_exact_resume import (
+    install_episode_checkpoints,
+    install_exact_resume,
+    interval_notes,
+    load_checkpoint as load_happo_checkpoint,
+    preserved_progress_log,
+    restore_progress_log,
+    run_fingerprint,
+)
 from citylearn_v3_training_common import (
     CityLearnHARLEnv,
     FiniteTensorBoardWriter,
@@ -80,6 +90,13 @@ def parse_args():
         action="store_true",
         help="Salvage KPI tail: skip streaming 49x8760 CSV rows from Drive; advance counters only.",
     )
+    parser.add_argument(
+        "--resume-exact",
+        dest="resume_exact",
+        action="store_true",
+        help="SPEC-015 D-M3-14: continue an interrupted attempt from its verified episode checkpoint "
+        "(<output-dir>/resume/manifest.json) with the exact state it had; fails closed without one.",
+    )
     return parser.parse_args()
 
 
@@ -135,13 +152,19 @@ def main() -> int:
     )
     configured_episodes = max(1, configured_num_env_steps // max(args.episode_time_steps, 1) // rollout_threads)
 
+    # SPEC-015 D-M3-14: the exact checkpoint is verified before anything is built (fails closed), and the
+    # legacy heuristic resume never runs together with --no-resume or --resume-exact.
+    resume_exact = bool(getattr(args, "resume_exact", False))
+    exact_checkpoint = load_happo_checkpoint(output_dir, args) if resume_exact else None
+    exact_offset = int(exact_checkpoint["episode"]) if exact_checkpoint is not None else 0
+    exact_fingerprint = run_fingerprint(args)
     resume_plan = discover_job_resume_plan(
         output_dir,
         algorithm="happo",
         target_episodes=configured_episodes,
         episode_time_steps=args.episode_time_steps,
         rollout_threads=rollout_threads,
-        allow_resume=bool(getattr(args, "resume", True)),
+        allow_resume=bool(getattr(args, "resume", True)) and not resume_exact,
         output_root=training_output_root,
     )
     if resume_plan.get("active"):
@@ -153,12 +176,28 @@ def main() -> int:
             flush=True,
         )
     write_job_resume_manifest(output_dir, resume_plan)
+    # The runner trains only the episodes the exact checkpoint still lacks; every artifact keeps
+    # describing the whole attempt (configured_episodes stays the target).
+    runner_num_env_steps = configured_num_env_steps
+    if exact_checkpoint is not None:
+        if rollout_threads != 1:
+            raise EpisodeResumeError("exact HAPPO resume needs --n-rollout-threads 1")
+        if int(exact_checkpoint["counters"]["target_episodes"]) != configured_episodes:
+            raise EpisodeResumeError(
+                f"checkpoint target {exact_checkpoint['counters']['target_episodes']} != {configured_episodes}"
+            )
+        runner_num_env_steps = (configured_episodes - exact_offset) * args.episode_time_steps
+        print(
+            f"[happo] EXACT RESUME ep {exact_offset}/{configured_episodes} "
+            f"-> {configured_episodes - exact_offset} remaining",
+            flush=True,
+        )
 
     # Resume offset for the live-progress/CSV adapter. HAPPO runs envs in SubprocVecEnv
     # worker processes, so the offset MUST be injected via the constructor (it runs in
     # the worker) — not after runner creation (that object lives in the main process).
     happo_resume_completed = (
-        int(resume_plan["completed_episodes"]) if resume_plan.get("active") else 0
+        int(resume_plan["completed_episodes"]) if resume_plan.get("active") else exact_offset
     )
     from citylearn_v3_training_common import happo_salvage_kpi_tail_job
 
@@ -247,7 +286,7 @@ def main() -> int:
     algo_args["device"]["torch_threads"] = args.torch_threads
     algo_args["train"]["n_rollout_threads"] = rollout_threads
     algo_args["train"]["episode_length"] = args.episode_time_steps
-    algo_args["train"]["num_env_steps"] = configured_num_env_steps
+    algo_args["train"]["num_env_steps"] = runner_num_env_steps
     algo_args["train"]["log_interval"] = max(1, int(args.log_interval))
     algo_args["train"]["eval_interval"] = max(1, int(args.eval_interval))
     algo_args["eval"]["use_eval"] = False
@@ -272,7 +311,11 @@ def main() -> int:
         algo_args["train"]["model_dir"] = str(resume_plan["model_dir"])
 
     runner_args = {"algo": "happo", "env": "gym", "exp_name": args.exp_name}
+    earlier_progress_log = (
+        preserved_progress_log(artifact_dirs["checkpoints"]) if exact_checkpoint is not None else None
+    )
     runner = RUNNER_REGISTRY["happo"](runner_args, algo_args, env_args)
+    restore_progress_log(runner, earlier_progress_log)
     tensorboard_audit_path = output_dir / "data" / "tensorboard_finite_filter.jsonl"
     finite_writer = FiniteTensorBoardWriter(runner.writter, tensorboard_audit_path)
     runner.writter = finite_writer
@@ -318,6 +361,18 @@ def main() -> int:
     # outputs of every agent drive no equipment (D03) and are left out of its ratio.
     action_map = map_adapter.continuous_action_map()
     real_action_dimensions = apply_real_action_masks(runner, action_map, list(map_adapter.agents))
+    # SPEC-015 D-M3-14: checkpoint every episode of a fresh or exactly resumed attempt (never of the legacy
+    # heuristic resume, whose state is not exact); with one in-process environment only.
+    exact_resume_info = {"resumed_from_episode": exact_offset if exact_checkpoint is not None else None,
+                         "checkpoints": "per_episode", "notes": []}
+    if exact_checkpoint is not None:
+        exact_resume_info["restored"] = install_exact_resume(runner, exact_checkpoint)
+        exact_resume_info["notes"] = interval_notes(algo_args, exact_offset)
+    if not resume_plan.get("active") and rollout_threads == 1:
+        install_episode_checkpoints(runner, output_dir, start_episode=exact_offset,
+                                    target_episodes=configured_episodes, fingerprint=exact_fingerprint)
+    elif not resume_plan.get("active"):
+        exact_resume_info["checkpoints"] = "unavailable_with_parallel_rollout_threads"
     report = citylearn_v3_training_report(None)
     artifacts = {}
     hyperparameters = {
@@ -353,6 +408,7 @@ def main() -> int:
         "reward_metadata": reward_metadata,
         "job_resume": resume_plan,
         "training_state_resume": training_state_resume,
+        "exact_resume": exact_resume_info,
     }
 
     heartbeat_stop = None

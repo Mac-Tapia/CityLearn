@@ -16,6 +16,7 @@ import hashlib
 import importlib
 import itertools
 import json
+import re
 import os
 import pickle
 import shutil
@@ -1125,6 +1126,34 @@ def write_csv(path: Path, rows: Sequence[Mapping[str, Any]]) -> None:
 def _write_csv_mirrors(paths: Sequence[Path], rows: Sequence[Mapping[str, Any]]) -> None:
     for path in paths:
         write_csv(path, rows)
+
+
+_CSV_INT = re.compile(r'^-?\d+$')
+
+
+def decode_csv_cell(text: Any) -> Any:
+    """Invert uc3m persistence._csv_safe for a scalar cell written by the adapter (SPEC-015 D-M3-14).
+
+    None was written as '', bools as 'True'/'False', ints and floats with str() (a float's str round-trips
+    exactly); anything else stays a string. Rows a resume reloads into memory must have their types back:
+    a reloaded 'False' is truthy and would count every reloaded row as a finished episode.
+    """
+    if not isinstance(text, str):
+        return text
+    if text == '':
+        return None
+    if text in ('True', 'False'):
+        return text == 'True'
+    if _CSV_INT.match(text):
+        return int(text)
+    try:
+        return float(text)
+    except ValueError:
+        return text
+
+
+def _decoded_csv_rows(path: Path) -> List[Dict[str, Any]]:
+    return [{key: decode_csv_cell(value) for key, value in row.items()} for row in read_csv_rows(path)]
 
 
 def read_csv_rows(path: Path) -> List[Dict[str, Any]]:
@@ -7912,7 +7941,7 @@ class CityLearnV3BackendAdapter:
             if kept_ts_count > 0:
                 # Flushed counts index the in-memory buffer. Retain the same
                 # prefix there, otherwise new episodes are silently skipped.
-                self.timeseries_records = read_csv_rows(self._incremental_ts_path)
+                self.timeseries_records = _decoded_csv_rows(self._incremental_ts_path)
                 self._ts_fieldnames = sorted(ts_fields) if ts_fields else None
                 self._ts_flushed_count = kept_ts_count
                 summary["timeseries_rows"] = kept_ts_count
@@ -7930,7 +7959,7 @@ class CityLearnV3BackendAdapter:
                 dedup_keys=("episode", "episode_step", "agent"),
             )
             if kept_trace_count > 0:
-                self.trace_records = read_csv_rows(self._incremental_trace_path)
+                self.trace_records = _decoded_csv_rows(self._incremental_trace_path)
                 self._trace_fieldnames = sorted(trace_fields) if trace_fields else None
                 self._trace_flushed_count = kept_trace_count
                 summary["trace_rows"] = kept_trace_count

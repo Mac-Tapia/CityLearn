@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import argparse
+import os
+import random
 import sys
 import traceback
 from pathlib import Path
@@ -11,7 +13,21 @@ import numpy as np
 import torch
 
 from checkpoint_state import restore_owner_training_state, wrap_save_with_training_state
-from masac_runtime_optimizations import install_masac_runtime_optimizations
+from episode_resume import (
+    RESUME_FLAG,
+    EpisodeResumeError,
+    clear_episode_checkpoints,
+    load_episode_checkpoint,
+    restore_common,
+    save_episode_checkpoint,
+)
+from masac_runtime_optimizations import (
+    install_masac_runtime_optimizations,
+    rebuild_replay_buffer,
+    replay_chunk,
+    replay_digest,
+    run_masac_epochs,
+)
 
 from citylearn_v3_training_common import (
     CityLearnSMACDiscreteEnv,
@@ -109,7 +125,82 @@ def parse_args():
         help="Seconds between live_progress heartbeat writes while MASAC updates backend networks.",
     )
     parser.add_argument("--cuda", action="store_true")
+    parser.add_argument(
+        RESUME_FLAG,
+        dest="resume_exact",
+        action="store_true",
+        help=(
+            "SPEC-015 D-M3-14: continue this attempt from its last episode checkpoint (<output_dir>/resume) "
+            "with the exact state the uninterrupted run had there; fails when there is none. "
+            "The heuristic weights-only resume never runs with this flag."
+        ),
+    )
     return parser.parse_args()
+
+
+# Test-only: record the sha256 of the whole replay buffer in every episode checkpoint and verify it after the
+# buffer is rebuilt on resume (hashing ~45 GiB per episode is too slow for the campaign).
+REPLAY_DIGEST_ENV = "MADRL_EXACT_RESUME_REPLAY_DIGEST"
+ADAPTER_EPISODE_STATE = (
+    "_episode_reward_sums", "_episode_reward_mean_sums", "_episode_reward_counts", "_episode_reward_mean_counts",
+    "_total_reward_sum", "_total_reward_mean_sum", "_total_reward_count", "_total_reward_mean_count",
+    "last_completed_episode", "last_completed_global_step", "last_completed_time_step",
+    "last_completed_objectives", "last_completed_kpi_frame_rows", "last_completed_snapshot_error",
+)
+
+
+def env_episode_tracker(env):
+    """The CityLearn EpisodeTracker of the core env (citylearn/base.py). Every reset advances its episode index,
+    which selects the episode split and seeds the env's EV drift generator (citylearn/citylearn.py reset:
+    RandomState(random_seed + episode)); a new process would start it again at 0."""
+    tracker = getattr(env.adapter._cached_core_env, "episode_tracker", None)
+    if tracker is None:
+        raise EpisodeResumeError("the CityLearn env exposes no episode_tracker to checkpoint")
+    return tracker
+
+
+def masac_resume_modules(learner) -> dict:
+    """Every network of the MASAC learner, eval and target, and the entropy temperature."""
+    return {
+        "policy": learner.agent.policy,
+        "eval_rnn": learner.eval_rnn,
+        "target_rnn": learner.target_rnn,
+        "eval_rnn_2": learner.eval_rnn_2,
+        "target_rnn_2": learner.target_rnn_2,
+        "eval_qmix_net": learner.eval_qmix_net,
+        "target_qmix_net": learner.target_qmix_net,
+        "eval_qmix_net_2": learner.eval_qmix_net_2,
+        "target_qmix_net_2": learner.target_qmix_net_2,
+        "log_alpha": {"log_alpha": learner.log_alpha.detach().clone()},
+    }
+
+
+def _alpha_record(alpha):
+    if torch.is_tensor(alpha):
+        return {"kind": "log_alpha_exp", "value": alpha.detach().cpu().clone()}
+    return {"kind": "float", "value": float(alpha)}
+
+
+def restore_masac_learner(learner, checkpoint) -> None:
+    """Load every network in place (the optimizers keep their parameter objects) and the temperature."""
+    stored = checkpoint["modules"]
+    modules = masac_resume_modules(learner)
+    if set(stored) != set(modules):
+        raise EpisodeResumeError(f"checkpoint modules {sorted(stored)} differ from the learner {sorted(modules)}")
+    for name, module in modules.items():
+        if name != "log_alpha":
+            module.load_state_dict(stored[name])
+    with torch.no_grad():
+        learner.log_alpha.copy_(stored["log_alpha"]["log_alpha"].to(learner.log_alpha.device))
+    alpha = checkpoint["counters"]["alpha"]
+    if alpha["kind"] == "log_alpha_exp":
+        # train_critic sets alpha = log_alpha.exp() right after the alpha step; recomputing it gives the same
+        # tensor (and the same graph to log_alpha) the uninterrupted run used.
+        learner.alpha = learner.log_alpha.exp()
+        if not torch.equal(learner.alpha.detach().cpu(), alpha["value"]):
+            raise EpisodeResumeError("restored alpha differs from log_alpha.exp() of the checkpoint")
+    else:
+        learner.alpha = float(alpha["value"])
 
 
 def estimate_replay_buffer_gib(
@@ -257,13 +348,32 @@ def main() -> int:
     artifact_dirs = ensure_artifact_layout(output_dir)
     configured_episodes = int(args.episodes if args.episodes is not None else args.epochs)
 
+    # SPEC-015 D-M3-14: an exact resume loads (and verifies) its episode checkpoint before anything else and
+    # fails closed without one. Any other start is a new attempt: the resume files of an earlier attempt in
+    # this directory are removed so a cut before the first new checkpoint can never resume the old one.
+    exact_resume = bool(getattr(args, "resume_exact", False))
+    exact_checkpoint = None
+    if exact_resume:
+        exact_checkpoint = load_episode_checkpoint(output_dir, algorithm="MASAC")
+        if exact_checkpoint is None:
+            raise EpisodeResumeError(f"{RESUME_FLAG} given but {output_dir} holds no episode checkpoint")
+        if int(exact_checkpoint["episode"]) > configured_episodes:
+            raise EpisodeResumeError(
+                f"checkpoint at episode {exact_checkpoint['episode']} is beyond the {configured_episodes} of the run")
+    else:
+        clear_episode_checkpoints(output_dir)
+
     resume_plan = discover_job_resume_plan(
         output_dir,
         algorithm="masac",
         target_episodes=configured_episodes,
         episode_time_steps=args.episode_time_steps,
-        allow_resume=bool(getattr(args, "resume", True)),
+        # The heuristic weights-only resume never runs with --no-resume or --resume-exact.
+        allow_resume=bool(getattr(args, "resume", True)) and not exact_resume,
     )
+    if exact_resume:
+        resume_plan["note"] = "exact_resume_from_episode_checkpoint"
+        resume_plan["exact_resume_completed_episodes"] = int(exact_checkpoint["episode"])
     if resume_plan.get("active"):
         configured_episodes = int(resume_plan["remaining_episodes"])
         print(
@@ -278,6 +388,10 @@ def main() -> int:
     masac_resume_completed = (
         int(resume_plan["completed_episodes"]) if resume_plan.get("active") else 0
     )
+    if exact_resume:
+        # Same offset as the heuristic resume: the adapter keeps the rows of the completed episodes (rewound to
+        # the checkpoint by the entrypoint) and continues the episode numbering after them.
+        masac_resume_completed = int(exact_checkpoint["episode"])
     env = CityLearnSMACDiscreteEnv(
         schema_path=args.schema_path,
         scenario=args.scenario,
@@ -410,6 +524,9 @@ def main() -> int:
 
     torch.manual_seed(args.seed)
     np.random.seed(args.seed)
+    # SPEC-015 D-M3-14: Python's generator is part of every episode checkpoint; seeded like numpy and torch so
+    # two processes of the same attempt start from the same state (no MASAC code draws from it after this).
+    random.seed(args.seed)
     report = citylearn_v3_training_report(None)
     artifacts = {}
     hyperparameters = {
@@ -462,6 +579,30 @@ def main() -> int:
         "reward_metadata": env.adapter.reward_metadata,
         "job_resume": resume_plan,
     }
+    # Everything that fixes the trajectory; an exact resume refuses a checkpoint of another configuration.
+    resume_signature = {
+        "schema_path": str(args.schema_path), "scenario": args.scenario, "seed": int(args.seed),
+        "episode_time_steps": int(args.episode_time_steps), "n_epoch": int(backend_args.n_epoch),
+        "n_episodes": int(backend_args.n_episodes), "buffer_size": int(backend_args.buffer_size),
+        "n_agents": int(backend_args.n_agents), "n_actions": int(backend_args.n_actions),
+        "obs_shape": int(backend_args.obs_shape), "state_shape": int(backend_args.state_shape),
+        "action_bins": int(args.action_bins), "discrete_action_mode": args.discrete_action_mode,
+        "critic_batch_size": int(backend_args.critic_batch_size),
+        "critic_train_steps": int(backend_args.critic_train_steps),
+        "actor_sample_times": int(backend_args.actor_sample_times),
+        "sequence_length": sequence_length, "sequence_burn_in": sequence_burn_in,
+        "rnn_hidden_dim": int(backend_args.rnn_hidden_dim), "qmix_hidden_dim": int(backend_args.qmix_hidden_dim),
+        "hyper_hidden_dim": int(backend_args.hyper_hidden_dim), "gamma": float(backend_args.gamma),
+        "actor_lr": float(backend_args.actor_lr), "critic_lr": float(backend_args.critic_lr),
+        "alpha_lr": float(args.alpha_lr), "grad_norm_clip": float(backend_args.grad_norm_clip),
+        "use_rnn": bool(backend_args.use_rnn), "normalize_observations": bool(args.normalize_observations),
+        "cuda": bool(backend_args.cuda),
+    }
+    if exact_resume:
+        stored_signature = exact_checkpoint["counters"].get("signature")
+        if stored_signature != resume_signature:
+            raise EpisodeResumeError(
+                f"checkpoint configuration {stored_signature} differs from this attempt {resume_signature}")
 
     heartbeat_stop = None
     heartbeat_thread = None
@@ -531,8 +672,75 @@ def main() -> int:
         # that can raise inside a headless subprocess. Salvage trained weights and write
         # artifacts no matter what, so a late failure never discards real progress.
         run_error: BaseException | None = None
+        buffer = runner.actor_critic_buffer
+        # Exact episode checkpoints need the epochs of this attempt to start from 0; the legacy heuristic resume
+        # restarts the epoch count on a shorter run and keeps its weights-only behaviour, without checkpoints.
+        checkpoints_enabled = learner is not None and not resume_plan.get("active")
+        digest_replay = os.environ.get(REPLAY_DIGEST_ENV) == "1"
+
+        def checkpoint_epoch(episode, train_steps, epsilon, episode_batch):
+            # Called after the epoch's updates and their save_model files, and after the adapter flushed the
+            # episode's timeseries/trace rows, so the checkpoint's artifact index ends at this boundary.
+            counters = {
+                "signature": resume_signature,
+                "train_steps": int(train_steps),
+                "epsilon": epsilon,
+                "rollout_epsilon": runner.rolloutWorker.epsilon,
+                "win_rates": list(runner.win_rates),
+                "episode_rewards": list(runner.episode_rewards),
+                "alpha": _alpha_record(learner.alpha),
+                "replay_current_idx": int(buffer.current_idx),
+                "replay_current_size": int(buffer.current_size),
+                "adapter": {name: getattr(env.adapter, name) for name in ADAPTER_EPISODE_STATE},
+                "env_episode_tracker": dict(vars(env_episode_tracker(env))),
+            }
+            if digest_replay:
+                counters["replay_digest"] = replay_digest(buffer)
+            save_episode_checkpoint(
+                output_dir, algorithm="MASAC", episode=int(episode),
+                modules=masac_resume_modules(learner), optimizer_specs=masac_optimizer_specs,
+                counters=counters, replay_chunk=replay_chunk(buffer, episode_batch),
+                replay_keep_last=int(buffer.size),
+            )
+
+        start_epoch, start_train_steps, start_epsilon = 0, 0, None
+        if exact_resume:
+            counters = exact_checkpoint["counters"]
+            completed = int(exact_checkpoint["episode"])
+            restore_masac_learner(learner, exact_checkpoint)
+            try:
+                rebuilt = rebuild_replay_buffer(buffer, exact_checkpoint["replay_chunks"], completed)
+            except ValueError as broken:
+                raise EpisodeResumeError(str(broken)) from broken
+            if (rebuilt["current_idx"], rebuilt["current_size"]) != (
+                    counters["replay_current_idx"], counters["replay_current_size"]):
+                raise EpisodeResumeError(f"rebuilt replay {rebuilt} differs from the checkpoint counters")
+            if "replay_digest" in counters and replay_digest(buffer) != counters["replay_digest"]:
+                raise EpisodeResumeError("rebuilt replay buffer differs from the checkpoint digest")
+            runner.win_rates[:] = list(counters["win_rates"])
+            runner.episode_rewards[:] = list(counters["episode_rewards"])
+            runner.rolloutWorker.epsilon = counters["rollout_epsilon"]
+            for name, value in counters["adapter"].items():
+                setattr(env.adapter, name, value)
+            tracker = env_episode_tracker(env)
+            if set(vars(tracker)) != set(counters["env_episode_tracker"]):
+                raise EpisodeResumeError("the env episode tracker differs from the checkpoint's")
+            vars(tracker).update(counters["env_episode_tracker"])
+            start_epoch, start_train_steps, start_epsilon = completed, int(counters["train_steps"]), counters["epsilon"]
+            # Last: optimizers by owner, registered providers, then the RNG states; nothing draws a random
+            # number between this call and the first step of episode completed + 1.
+            restored = restore_common(exact_checkpoint, masac_optimizer_specs)
+            exact_checkpoint = None   # release the loaded state
+            hyperparameters["exact_resume"] = {**restored, "rebuilt_replay": rebuilt,
+                                               "train_steps": start_train_steps}
+            print(f"[masac] EXACT RESUME after episode {completed}/{configured_episodes} "
+                  f"(train_steps {start_train_steps}, replay {rebuilt['current_size']} episodes)", flush=True)
+        hyperparameters["exact_resume_checkpoints"] = bool(checkpoints_enabled)
         try:
-            runner.run(args.seed)
+            run_masac_epochs(
+                runner, args.seed, start_epoch=start_epoch, train_steps=start_train_steps, epsilon=start_epsilon,
+                on_epoch_end=checkpoint_epoch if checkpoints_enabled else None,
+            )
         except Exception as exc:  # noqa: BLE001 - salvage on any backend tail failure
             run_error = exc
             traceback.print_exc()

@@ -13,7 +13,10 @@ from pathlib import Path
 import numpy as np
 import torch
 
+import episode_resume
+import matd3_exact_resume as exact
 from checkpoint_state import restore_owner_training_state, wrap_save_with_training_state
+from episode_resume import RESUME_FLAG
 from citylearn_v3_training_common import (
     CityLearnOffPolicyVecEnv,
     FiniteTensorBoardWriter,
@@ -71,6 +74,9 @@ def parse_args():
     parser.add_argument("--live-heartbeat-seconds", default=30, type=int)
     parser.add_argument("--cuda", action="store_true")
     parser.add_argument("--experiment-name", default="citylearn_v3_matd3")
+    # SPEC-015 D-M3-14: continue an interrupted attempt from its last episode checkpoint, exactly.
+    parser.add_argument(RESUME_FLAG, dest="resume_exact", action="store_true",
+                        help="Resume exactly from <output_dir>/resume/manifest.json (never the heuristic resume).")
     return parser.parse_args()
 
 
@@ -98,12 +104,21 @@ def main() -> int:
     )
     configured_episodes = max(1, configured_num_env_steps // max(args.episode_time_steps, 1))
 
+    # D-M3-14: --resume-exact continues from the verified episode checkpoint; the heuristic resume below is
+    # disabled under it (and under --no-resume), so the configuration stays the whole attempt's.
+    exact_checkpoint = None
+    if args.resume_exact:
+        exact_checkpoint = episode_resume.load_episode_checkpoint(output_dir, algorithm=exact.ALGORITHM)
+        if exact_checkpoint is None:
+            raise episode_resume.EpisodeResumeError(
+                f"{RESUME_FLAG} requires {episode_resume.resume_root(output_dir)}/manifest.json")
+        print(f"[matd3] exact resume from episode {exact_checkpoint['episode']}/{configured_episodes}", flush=True)
     resume_plan = discover_job_resume_plan(
         output_dir,
         algorithm="matd3",
         target_episodes=configured_episodes,
         episode_time_steps=args.episode_time_steps,
-        allow_resume=bool(getattr(args, "resume", True)),
+        allow_resume=bool(getattr(args, "resume", True)) and not args.resume_exact,
         output_root=training_output_root,
     )
     if resume_plan.get("active"):
@@ -135,6 +150,16 @@ def main() -> int:
         action_grid=int(getattr(args, "action_grid_levels", 0) or 0),
         resume_completed_episodes=matd3_resume_completed,
     )
+    # D-M3-14: the env's episode window and EV-drift generator follow its reset count; a resume replays it.
+    env_resets = {"count": 0}
+    _env_reset = env.reset
+
+    def _counted_reset():
+        observation = _env_reset()
+        env_resets["count"] += 1
+        return observation
+
+    env.reset = _counted_reset
 
     gpu_runtime = configure_torch_runtime(
         torch,
@@ -190,7 +215,8 @@ def main() -> int:
             share_policy=bool(all_args.share_policy),
         )
     else:
-        per_policy_buffer = max(500, cli_buffer)
+        # The exact-resume equivalence test lowers this smoke floor so its ring buffer wraps in a few steps.
+        per_policy_buffer = max(int(os.environ.get(exact.TEST_BUFFER_FLOOR_ENV, "500")), cli_buffer)
     all_args.buffer_size = per_policy_buffer
 
     policy_info = {
@@ -257,7 +283,17 @@ def main() -> int:
     }
 
     matd3_resuming = bool(resume_plan.get("active"))
-    runner = MPERunner(config=config)
+    if exact_checkpoint is not None:
+        # The warm-up's transitions come back with the replay chunks: the restored run does not simulate it.
+        class _ExactResumeRunner(MPERunner):
+            def warmup(self, num_warmup_episodes):
+                print(f"[matd3] exact resume: warm-up of {num_warmup_episodes} episodes restored from the "
+                      "checkpoint, not simulated again", flush=True)
+
+        runner = _ExactResumeRunner(config=config)
+    else:
+        runner = MPERunner(config=config)
+    replay_tracker = exact.ReplayTracker(runner)
     if hasattr(runner, "writter"):
         finite_writer = FiniteTensorBoardWriter(
             runner.writter,
@@ -311,7 +347,43 @@ def main() -> int:
         )
     else:
         env.adapter.clear_records()
-    total_num_steps = 0
+    episode_resume.register_state_provider(exact.ADAPTER_PROVIDER, *exact.adapter_state_provider(env.adapter))
+    exact_resume_info = None
+    if exact_checkpoint is not None:
+        # Order: the env resets (they move the env and may draw from global generators), then weights,
+        # replay and counters, then optimizers, providers and, last, the RNG states (restore_common).
+        stored = exact_checkpoint["counters"]
+        exact.replay_env_resets(env, int(stored["env_resets"]), stored["carried_obs"])
+        modules = exact.policy_modules(runner)
+        if set(modules) != set(exact_checkpoint["modules"]):
+            raise episode_resume.EpisodeResumeError("checkpoint networks do not match the live policies")
+        for name, module in modules.items():
+            module.load_state_dict(exact_checkpoint["modules"][name])
+        exact.rebuild_buffers(runner, exact_checkpoint["replay_chunks"], stored["buffers"])
+        exact.restore_runner(runner, stored)
+        exact_resume_info = episode_resume.restore_common(exact_checkpoint, matd3_optimizer_specs)
+        exact_episode = int(exact_checkpoint["episode"])
+        chunk_sizes = list(stored["replay_chunk_sizes"])
+        print(f"[matd3] exact resume: state of episode {exact_episode} restored "
+              f"(total_env_steps={runner.total_env_steps}, replay chunks={exact_resume_info['replay_chunks']})",
+              flush=True)
+    else:
+        exact_episode = 0
+        chunk_sizes = []
+    # Episode checkpoints are written unless the legacy heuristic resume drives this run (its episode
+    # numbering and warm-up are not an uninterrupted run's).
+    write_exact_checkpoints = not matd3_resuming
+    if exact_checkpoint is None and write_exact_checkpoints:
+        # Episode 0 is the warm-up: its transitions fill the buffer the first training episode samples.
+        chunk_sizes = [int(next(iter(runner.buffer.policy_buffers.values())).filled_i)]
+        episode_resume.save_episode_checkpoint(
+            output_dir, algorithm=exact.ALGORITHM, episode=0, modules=exact.policy_modules(runner),
+            optimizer_specs=matd3_optimizer_specs,
+            counters=exact.runner_counters(runner, replay_tracker, episode=0, env_resets=env_resets["count"],
+                                           chunk_sizes=chunk_sizes),
+            replay_chunk=replay_tracker.chunk(warmup=True),
+            replay_keep_last=exact.keep_last(chunk_sizes, all_args.buffer_size))
+    total_num_steps = int(runner.total_env_steps)
     report = citylearn_v3_training_report(None)
     artifacts = {}
     hyperparameters = {
@@ -346,6 +418,8 @@ def main() -> int:
         "job_resume": resume_plan,
         "training_state_resume": training_state_resume,
     }
+    if exact_resume_info is not None:
+        hyperparameters["exact_resume"] = {**exact_resume_info, "decision": "D-M3-14"}
 
     heartbeat_stop = None
     heartbeat_thread = None
@@ -362,7 +436,23 @@ def main() -> int:
         run_error: BaseException | None = None
         try:
             while total_num_steps < all_args.num_env_steps:
+                replay_tracker.start_episode()
                 total_num_steps = runner.run()
+                exact_episode += 1
+                if write_exact_checkpoints:
+                    # D-M3-14: after run() wrote this episode's series, logs and models.
+                    chunk_sizes.append(min(int(next(iter(replay_tracker.inserted.values()))),
+                                           int(all_args.buffer_size)))
+                    episode_resume.save_episode_checkpoint(
+                        output_dir, algorithm=exact.ALGORITHM, episode=exact_episode,
+                        modules=exact.policy_modules(runner), optimizer_specs=matd3_optimizer_specs,
+                        counters=exact.runner_counters(runner, replay_tracker, episode=exact_episode,
+                                                       env_resets=env_resets["count"], chunk_sizes=chunk_sizes),
+                        replay_chunk=replay_tracker.chunk(),
+                        replay_keep_last=exact.keep_last(chunk_sizes, all_args.buffer_size))
+            dump_path = os.environ.get(exact.DUMP_REPLAY_ENV)
+            if dump_path:
+                exact.dump_replay(runner, dump_path)
         except Exception as exc:  # noqa: BLE001 - salvage on any backend failure
             run_error = exc
             traceback.print_exc()
