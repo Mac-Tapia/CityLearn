@@ -221,7 +221,7 @@ def adapter_state_provider(adapter):
     """Getter/setter of the adapter's own bookkeeping; the in-memory rows are re-read from its CSVs."""
     import copy
 
-    from citylearn_v3_training_common import read_csv_rows
+    from citylearn_v3_training_common import count_csv_rows, read_csv_rows
 
     def getter() -> Dict[str, Any]:
         return {name: copy.deepcopy(getattr(adapter, name, None)) for name in ADAPTER_SCALARS}
@@ -231,16 +231,23 @@ def adapter_state_provider(adapter):
             setattr(adapter, name, copy.deepcopy(state[name]))
         # The in-memory rows of the uninterrupted run are the last flushed ones of each incremental CSV
         # (rows written before clear_records, i.e. the warm-up, precede them in the file).
-        for count_name, records_name, path in (
-                ('_ts_flushed_count', 'timeseries_records', adapter._incremental_ts_path),
-                ('_trace_flushed_count', 'trace_records', adapter._incremental_trace_path)):
-            count = int(state[count_name] or 0)
-            rows: List[Dict[str, Any]] = read_csv_rows(path) if (count and path is not None) else []
-            if len(rows) < count:
-                raise episode_resume.EpisodeResumeError(
-                    f'{path} holds {len(rows)} rows, the checkpoint needs its last {count}')
-            kept = rows[len(rows) - count:] if count else []
-            setattr(adapter, records_name, [{key: decode_cell(value) for key, value in row.items()} for row in kept])
+        count = int(state['_ts_flushed_count'] or 0)
+        path = adapter._incremental_ts_path
+        rows: List[Dict[str, Any]] = read_csv_rows(path) if (count and path is not None) else []
+        if len(rows) < count:
+            raise episode_resume.EpisodeResumeError(
+                f'{path} holds {len(rows)} rows, the checkpoint needs its last {count}')
+        kept = rows[len(rows) - count:] if count else []
+        adapter.timeseries_records = [{key: decode_cell(value) for key, value in row.items()} for row in kept]
+        # SPEC-015 D-M3-20: the trace is never held in memory beyond its unwritten rows. At an episode
+        # checkpoint every row is on disk, so none is reloaded; the file only has to hold them.
+        count = int(state['_trace_flushed_count'] or 0)
+        path = adapter._incremental_trace_path
+        held = count_csv_rows(path) if (count and path is not None) else 0
+        if held < count:
+            raise episode_resume.EpisodeResumeError(
+                f'{path} holds {held} rows, the checkpoint needs its last {count}')
+        adapter.trace_records = []
 
     return getter, setter
 

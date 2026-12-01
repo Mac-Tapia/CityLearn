@@ -1128,6 +1128,68 @@ def _write_csv_mirrors(paths: Sequence[Path], rows: Sequence[Mapping[str, Any]])
         write_csv(path, rows)
 
 
+def _adapter_trace_rows(adapter) -> Sequence[Mapping[str, Any]]:
+    """The attempt's whole step trace; streamed from disk when the adapter persists it (D-M3-20)."""
+    if adapter is None:
+        return []
+    if hasattr(adapter, "flushed_trace_rows"):
+        return adapter.flushed_trace_rows()
+    return list(getattr(adapter, "trace_records", []) or [])
+
+
+def _adapter_trace_row_count(adapter) -> int:
+    if adapter is None:
+        return 0
+    if hasattr(adapter, "trace_row_count"):
+        return int(adapter.trace_row_count())
+    return len(getattr(adapter, "trace_records", []) or [])
+
+
+def _write_trace_outputs(paths: Sequence[Path], rows: Sequence[Mapping[str, Any]]) -> None:
+    """Write the trace CSVs. A trace streamed from its own file is already written there; any other
+    output path gets a byte copy of it (atomic), never a rebuild through memory (D-M3-20)."""
+    if not isinstance(rows, PersistedTraceRows):
+        _write_csv_mirrors(paths, rows)
+        return
+    source = rows.path.resolve()
+    if rows.skip and source.is_file():
+        # The written trace holds the attempt's records only, as the rewrite from memory did: drop the
+        # leading warm-up rows, streaming, under the file's own header.
+        tmp_path = source.with_name(f"{source.name}.{os.getpid()}.{time.time_ns()}.records.tmp")
+        try:
+            with source.open("r", newline="", encoding="utf-8") as src, \
+                    tmp_path.open("w", newline="", encoding="utf-8") as dst:
+                reader = csv.reader(src)
+                writer = csv.writer(dst)
+                header = next(reader, None)
+                if header is not None:
+                    writer.writerow(header)
+                    for line in itertools.islice(reader, rows.skip, None):
+                        writer.writerow(line)
+            tmp_path.replace(source)
+            fsync_file(source)
+        finally:
+            if tmp_path.exists():
+                tmp_path.unlink(missing_ok=True)
+        rows.skip = 0
+    for path in paths:
+        target = Path(path)
+        if target.resolve() == source:
+            continue
+        target.parent.mkdir(parents=True, exist_ok=True)
+        tmp_path = target.with_name(f"{target.name}.{os.getpid()}.{time.time_ns()}.copy.tmp")
+        try:
+            if source.is_file():
+                shutil.copyfile(source, tmp_path)
+            else:
+                tmp_path.write_text("", encoding="utf-8")
+            tmp_path.replace(target)
+            fsync_file(target)
+        finally:
+            if tmp_path.exists():
+                tmp_path.unlink(missing_ok=True)
+
+
 _CSV_INT = re.compile(r'^-?\d+$')
 
 
@@ -1166,6 +1228,72 @@ def read_csv_rows(path: Path) -> List[Dict[str, Any]]:
             return [dict(row) for row in csv.DictReader(file)]
     except Exception:
         return []
+
+
+def iter_decoded_csv_rows(path: Path):
+    """Stream the rows of a CSV written by write_csv, one decoded dict at a time (never the whole file)."""
+    path = Path(path)
+    if not path.is_file():
+        return
+    with path.open("r", newline="", encoding="utf-8") as file:
+        for row in csv.DictReader(file):
+            yield {key: decode_csv_cell(value) for key, value in row.items()}
+
+
+def count_csv_rows(path: Path) -> int:
+    """Data rows of a CSV written by write_csv (quoted newlines counted correctly), streaming."""
+    path = Path(path)
+    if not path.is_file():
+        return 0
+    with path.open("r", newline="", encoding="utf-8") as file:
+        return max(0, sum(1 for _ in csv.reader(file)) - 1)
+
+
+# Unwritten trace rows an adapter may hold before it appends them to data/trace.csv (D-M3-20): ~0.5 GiB of
+# 579-column rows, against ~6 GiB for the whole 8760-step episode of 17 agents.
+TRACE_FLUSH_ROWS = 10000
+
+
+class PersistedTraceRows(Sequence):
+    """The step trace of an attempt read back from ``data/trace.csv`` on demand (SPEC-015 D-M3-20).
+
+    factura_v18 kept every trace row in memory for the whole attempt: one row per agent and step with
+    up to 579 columns, about 6 GiB more per 8760-step episode, and a resume reloaded the whole file.
+    The attempts of the 2026-12-01 screening were killed by the kernel's OOM killer at 23-33 GiB. The
+    adapter now writes each finished episode to the CSV and drops it from memory; readers at the end of
+    the attempt stream the file instead. Iteration yields the same decoded rows the file holds, then the
+    rows not yet written (``tail``); ``len`` and slices stream the file without keeping it.
+    """
+
+    def __init__(self, path: Path, tail: Sequence[Mapping[str, Any]] = (), count: Optional[int] = None,
+                 skip: int = 0):
+        # ``skip``: leading file rows that are not part of the attempt's records (the warm-up rows an
+        # adapter wrote before clear_records), left out exactly as the in-memory list left them out.
+        self.path = Path(path)
+        self._tail = list(tail)
+        self._count = count
+        self.skip = max(0, int(skip))
+
+    def __iter__(self):
+        yield from itertools.islice(iter_decoded_csv_rows(self.path), self.skip, None)
+        yield from self._tail
+
+    def __len__(self) -> int:
+        if self._count is None:
+            self._count = max(0, count_csv_rows(self.path) - self.skip)
+        return self._count + len(self._tail)
+
+    def __getitem__(self, index):
+        if isinstance(index, slice):
+            start, stop, step = index.indices(len(self))
+            if step != 1:
+                raise ValueError("PersistedTraceRows supports contiguous slices only")
+            return list(itertools.islice(iter(self), start, max(start, stop)))
+        size = len(self)
+        position = index + size if index < 0 else index
+        if not 0 <= position < size:
+            raise IndexError(index)
+        return next(itertools.islice(iter(self), position, None))
 
 
 def _stream_rewrite_csv_rows_lt_episode(
@@ -1253,6 +1381,29 @@ def _append_csv_rows_stable_schema(
     """
     from uc3m.application.training.persistence import append_csv_stable_schema
     append_csv_stable_schema(path, rows, fieldnames)
+
+
+def _rewrite_csv_with_header(path: Path, fieldnames: Sequence[str]) -> None:
+    """Rewrite a CSV under a wider header, streaming row by row, then swap it in atomically.
+
+    Cells of the new columns stay empty (decoded as None), as a full rewrite from memory left them.
+    """
+    path = Path(path)
+    if not path.is_file() or path.stat().st_size == 0:
+        return
+    tmp_path = path.with_name(f"{path.name}.{os.getpid()}.{time.time_ns()}.widen.tmp")
+    try:
+        with path.open("r", newline="", encoding="utf-8") as src, \
+                tmp_path.open("w", newline="", encoding="utf-8") as dst:
+            writer = csv.DictWriter(dst, fieldnames=list(fieldnames), extrasaction="raise")
+            writer.writeheader()
+            for row in csv.DictReader(src):
+                writer.writerow({key: ("" if row.get(key) is None else row.get(key)) for key in fieldnames})
+        tmp_path.replace(path)
+        fsync_file(path)
+    finally:
+        if tmp_path.exists():
+            tmp_path.unlink(missing_ok=True)
 
 
 def _write_markdown_table(path: Path, rows: Sequence[Mapping[str, Any]]) -> None:
@@ -1376,7 +1527,7 @@ def _report_source_metadata(candidate, adapter, objective_env, source_type: str)
         "last_recorded_time_step": last_row.get("time_step"),
         "last_recorded_all_done": last_row.get("all_done"),
         "timeseries_rows": len(getattr(adapter, "timeseries_records", []) or []) if adapter is not None else 0,
-        "trace_rows": len(getattr(adapter, "trace_records", []) or []) if adapter is not None else 0,
+        "trace_rows": _adapter_trace_row_count(adapter),
         "episode_time_steps": getattr(adapter, "episode_time_steps", None) if adapter is not None else None,
         "snapshot_error": getattr(adapter, "last_completed_snapshot_error", None) if adapter is not None else None,
     }
@@ -5939,29 +6090,56 @@ def _training_efficiency_rows(timeseries_rows: Sequence[Mapping[str, Any]]) -> L
     return output
 
 
-def _exploration_rows(trace_rows: Sequence[Mapping[str, Any]]) -> List[Dict[str, Any]]:
-    grouped: Dict[int, List[Mapping[str, Any]]] = {}
+def _grouped_trace_columns(
+    trace_rows: Sequence[Mapping[str, Any]],
+    group_key: str,
+    columns: Sequence[str],
+    *,
+    first_keys: Sequence[str] = (),
+) -> Dict[Any, Dict[str, Any]]:
+    """One streaming pass over the trace, grouped by ``group_key`` (SPEC-015 D-M3-20).
 
+    Each group keeps its row count, the values of ``first_keys`` in its first row and, per column,
+    the non-missing values as float64 (array('d'), 8 bytes a value) instead of the rows themselves:
+    numpy reduces them exactly as it reduced the lists of the in-memory rows.
+    """
+    from array import array
+
+    grouped: Dict[Any, Dict[str, Any]] = {}
     for row in trace_rows:
-        episode = row.get("episode")
+        key = row.get(group_key)
 
-        if episode is None:
+        if key is None:
             continue
 
-        grouped.setdefault(int(episode), []).append(row)
+        key = int(key) if group_key == "episode" else str(key)
+        group = grouped.get(key)
+        if group is None:
+            group = {"count": 0, "first": {name: row.get(name) for name in first_keys},
+                     "values": {column: array("d") for column in columns}}
+            grouped[key] = group
+        group["count"] += 1
+        for column in columns:
+            value = _as_float(row.get(column))
+
+            if value is not None:
+                group["values"][column].append(value)
+
+    return grouped
+
+
+def _exploration_rows(trace_rows: Sequence[Mapping[str, Any]]) -> List[Dict[str, Any]]:
+    grouped = _grouped_trace_columns(trace_rows, "episode", ("action_l2", "action_mean", "reward"))
 
     output: List[Dict[str, Any]] = []
 
-    for episode, rows in sorted(grouped.items()):
-        action_l2 = [_as_float(row.get("action_l2")) for row in rows]
-        action_mean = [_as_float(row.get("action_mean")) for row in rows]
-        reward = [_as_float(row.get("reward")) for row in rows]
-        action_l2 = [value for value in action_l2 if value is not None]
-        action_mean = [value for value in action_mean if value is not None]
-        reward = [value for value in reward if value is not None]
+    for episode, group in sorted(grouped.items()):
+        action_l2 = group["values"]["action_l2"]
+        action_mean = group["values"]["action_mean"]
+        reward = group["values"]["reward"]
         output.append({
             "episode": episode,
-            "agent_steps": len(rows),
+            "agent_steps": group["count"],
             "action_l2_mean": None if not action_l2 else float(np.mean(action_l2)),
             "action_l2_std": None if not action_l2 else float(np.std(action_l2)),
             "action_mean_average": None if not action_mean else float(np.mean(action_mean)),
@@ -5974,26 +6152,16 @@ def _exploration_rows(trace_rows: Sequence[Mapping[str, Any]]) -> List[Dict[str,
 
 
 def _agent_reward_rows(trace_rows: Sequence[Mapping[str, Any]]) -> List[Dict[str, Any]]:
-    grouped: Dict[str, List[Mapping[str, Any]]] = {}
-
-    for row in trace_rows:
-        agent = row.get("agent")
-
-        if agent is None:
-            continue
-
-        grouped.setdefault(str(agent), []).append(row)
+    grouped = _grouped_trace_columns(trace_rows, "agent", ("reward", "action_l2"))
 
     output: List[Dict[str, Any]] = []
 
-    for agent, rows in sorted(grouped.items()):
-        rewards = [_as_float(row.get("reward")) for row in rows]
-        action_l2 = [_as_float(row.get("action_l2")) for row in rows]
-        rewards = [value for value in rewards if value is not None]
-        action_l2 = [value for value in action_l2 if value is not None]
+    for agent, group in sorted(grouped.items()):
+        rewards = group["values"]["reward"]
+        action_l2 = group["values"]["action_l2"]
         output.append({
             "agent": agent,
-            "agent_steps": len(rows),
+            "agent_steps": group["count"],
             "reward_total": None if not rewards else float(np.sum(rewards)),
             "reward_mean": None if not rewards else float(np.mean(rewards)),
             "reward_min": None if not rewards else float(np.min(rewards)),
@@ -6235,41 +6403,36 @@ def _building_schema_rows(candidate, adapter=None) -> List[Dict[str, Any]]:
     return rows
 
 
+_TRACE_AGENT_SUMMARY_COLUMNS: Tuple[Tuple[str, str], ...] = (
+    ("reward", "team_reward"),
+    ("individual_reward", "individual_reward"),
+    ("action_l2", "action_l2"),
+    ("action_mean", "action_mean"),
+    ("observation_l2", "observation_l2"),
+    ("observation_mean", "observation_mean"),
+    ("grid_import_kwh", "grid_import"),
+    ("grid_export_kwh", "grid_export"),
+    ("net_electricity_consumption_kwh", "net_electricity_consumption"),
+    ("net_electricity_consumption_cost", "electricity_cost"),
+    ("net_electricity_consumption_emission", "carbon_emissions"),
+)
+
+
 def _trace_agent_summary_rows(trace_rows: Sequence[Mapping[str, Any]]) -> List[Dict[str, Any]]:
-    grouped: Dict[str, List[Mapping[str, Any]]] = {}
-
-    for row in trace_rows:
-        agent = row.get("agent")
-
-        if agent is None:
-            continue
-
-        grouped.setdefault(str(agent), []).append(row)
+    grouped = _grouped_trace_columns(trace_rows, "agent", [key for key, _ in _TRACE_AGENT_SUMMARY_COLUMNS],
+                                     first_keys=("agent_index",))
 
     output: List[Dict[str, Any]] = []
 
-    for agent, rows in sorted(grouped.items(), key=lambda item: _sort_agent_key(item[0])):
+    for agent, group in sorted(grouped.items(), key=lambda item: _sort_agent_key(item[0])):
         summary: Dict[str, Any] = {
             "agent": agent,
-            "agent_steps": len(rows),
-            "agent_index": rows[0].get("agent_index"),
+            "agent_steps": group["count"],
+            "agent_index": group["first"].get("agent_index"),
         }
 
-        for source_key, prefix in [
-            ("reward", "team_reward"),
-            ("individual_reward", "individual_reward"),
-            ("action_l2", "action_l2"),
-            ("action_mean", "action_mean"),
-            ("observation_l2", "observation_l2"),
-            ("observation_mean", "observation_mean"),
-            ("grid_import_kwh", "grid_import"),
-            ("grid_export_kwh", "grid_export"),
-            ("net_electricity_consumption_kwh", "net_electricity_consumption"),
-            ("net_electricity_consumption_cost", "electricity_cost"),
-            ("net_electricity_consumption_emission", "carbon_emissions"),
-        ]:
-            values = [_as_float(row.get(source_key)) for row in rows]
-            values = [value for value in values if value is not None]
+        for source_key, prefix in _TRACE_AGENT_SUMMARY_COLUMNS:
+            values = group["values"][source_key]
 
             if not values:
                 continue
@@ -7047,7 +7210,8 @@ def write_training_artifacts(
     include_statistical_trace = artifact_profile == "full"
 
     timeseries_rows = list(getattr(adapter, "timeseries_records", [])) if adapter is not None else []
-    trace_rows = list(getattr(adapter, "trace_records", [])) if adapter is not None else []
+    # SPEC-015 D-M3-20: the trace is streamed from data/trace.csv, never rebuilt in memory.
+    trace_rows = _adapter_trace_rows(adapter)
     episode_summaries = _episode_summaries(timeseries_rows)
     adapter_completed = int(getattr(adapter, "completed_episode_count", 0) or 0) if adapter else 0
     episodes_recorded = max(len(episode_summaries), adapter_completed)
@@ -7111,7 +7275,7 @@ def write_training_artifacts(
         trace_outputs.append(root_trace_path)
 
     _write_csv_mirrors(timeseries_outputs, timeseries_rows)
-    _write_csv_mirrors(trace_outputs, trace_rows)
+    _write_trace_outputs(trace_outputs, trace_rows)
 
     building_detail_paths: Dict[str, Dict[str, Any]] = {}
     for table_name, rows in building_detail_tables.items():
@@ -7959,7 +8123,9 @@ class CityLearnV3BackendAdapter:
                 dedup_keys=("episode", "episode_step", "agent"),
             )
             if kept_trace_count > 0:
-                self.trace_records = _decoded_csv_rows(self._incremental_trace_path)
+                # SPEC-015 D-M3-20: the kept rows stay on disk, never back in memory; only the count and
+                # the header are restored, and new episodes are appended to the same file.
+                self.trace_records = []
                 self._trace_fieldnames = sorted(trace_fields) if trace_fields else None
                 self._trace_flushed_count = kept_trace_count
                 summary["trace_rows"] = kept_trace_count
@@ -8024,12 +8190,47 @@ class CityLearnV3BackendAdapter:
             flushed_count=self._ts_flushed_count,
             fieldnames_ref=self._ts_fieldnames,
         )
-        self._trace_flushed_count, self._trace_fieldnames = self._incremental_flush_records(
-            path=self._incremental_trace_path,
-            all_records=self.trace_records,
-            flushed_count=self._trace_flushed_count,
-            fieldnames_ref=self._trace_fieldnames,
-        )
+        self._flush_trace_records()
+
+    def _flush_trace_records(self) -> None:
+        """Append the unwritten trace rows to data/trace.csv and drop them from memory (SPEC-015 D-M3-20).
+
+        ``trace_records`` holds only the rows not yet on disk and ``_trace_flushed_count`` the rows the
+        file holds, so memory stays at one episode of trace whatever the number of episodes. A schema
+        that grows (new columns mid-run) rewrites the file streaming, with the widened header.
+        """
+        path = self._incremental_trace_path
+        rows = self.trace_records
+        if path is None or not rows:
+            return
+        new_keys = sorted({k for r in rows for k in r.keys()})
+        if self._trace_fieldnames is None:
+            self._trace_fieldnames = new_keys
+        elif set(new_keys) - set(self._trace_fieldnames):
+            self._trace_fieldnames = sorted(set(self._trace_fieldnames) | set(new_keys))
+            _rewrite_csv_with_header(path, self._trace_fieldnames)
+        _append_csv_rows_stable_schema(path, rows, self._trace_fieldnames)
+        self._trace_flushed_count += len(rows)
+        self.trace_records = []
+
+    def trace_row_count(self) -> int:
+        """Trace rows of the attempt: those on disk plus those not yet written."""
+        return int(self._trace_flushed_count) + len(self.trace_records)
+
+    def flushed_trace_rows(self) -> Sequence[Mapping[str, Any]]:
+        """The whole trace of the attempt for the end-of-run artifacts, without loading it into memory.
+
+        With incremental persistence the unwritten rows are flushed first and the file is streamed
+        (PersistedTraceRows); without it (no live-progress folder) the rows never left memory.
+        """
+        if not self._incremental_enabled or self._incremental_trace_path is None:
+            return list(self.trace_records)
+        self._flush_trace_records()
+        # The file may start with rows written before clear_records (a warm-up); the records of the
+        # attempt are its last ``_trace_flushed_count`` rows, as the in-memory list held them.
+        held = int(self._trace_flushed_count)
+        total = count_csv_rows(self._incremental_trace_path)
+        return PersistedTraceRows(self._incremental_trace_path, count=min(held, total), skip=max(0, total - held))
 
     def _reward_metadata(self) -> Dict[str, Any]:
         reward_function = getattr(self._core_env(), "reward_function", None)
@@ -8435,6 +8636,12 @@ class CityLearnV3BackendAdapter:
                     row["individual_reward"] = _as_float(info["individual_reward"])
 
                 self.trace_records.append(row)
+
+            # SPEC-015 D-M3-20: one 8760-step episode is ~149k trace rows (~6 GiB as dicts); write them in
+            # blocks inside the episode too. A resume drops the rows of an unfinished episode from the file
+            # (rewind to the checkpoint size, or the episode filter of preload_resume_artifacts).
+            if self._incremental_enabled and len(self.trace_records) >= TRACE_FLUSH_ROWS:
+                self._flush_trace_records()
 
         if timeseries_row.get("all_done") is True:
             self._capture_completed_episode_snapshot(timeseries_row)

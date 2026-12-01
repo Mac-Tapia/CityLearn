@@ -267,7 +267,8 @@ def generate_report(
             progress_interval=progress_interval,
             replay_episode=replay_episode,
         )
-        trace_rows = list(adapter.trace_records)
+        # SPEC-015 D-M3-20: flushed rows live in data/trace.csv, not in adapter.trace_records.
+        trace_rows = list(adapter.flushed_trace_rows()) if hasattr(adapter, "flushed_trace_rows") else list(adapter.trace_records)
         kpi_rows = _citylearn_kpi_frame_rows(candidate)
     else:
         trace_rows = _read_csv_rows(trace_path)
