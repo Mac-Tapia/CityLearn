@@ -106,6 +106,19 @@ class CityLearnDecPOMDPEnv(ParallelEnv):
                 agent: self._with_bill_space(i, space)
                 for i, (agent, space) in enumerate(self._observation_spaces.items())
             }
+        # SPEC-015 D-M3-23: the v3 reward scales each building's references to its own load in the loaded split.
+        core = getattr(env, "unwrapped", env)
+        reward_function = getattr(core, "reward_function", None)
+        if hasattr(reward_function, "attach_buildings"):
+            reward_function.attach_buildings(getattr(core, "buildings", []))
+        if hasattr(reward_function, "set_building_load_series"):
+            # Base load plus the uncontrolled cooling and heating, an upper bound of the uncontrolled electric
+            # demand (every COP is >= 1): in a 5R1C dataset the air conditioning is not in non_shiftable_load.
+            reward_function.set_building_load_series([
+                np.asarray(b.energy_simulation.non_shiftable_load, dtype=float)
+                + np.asarray(b.energy_simulation.cooling_demand_without_control, dtype=float)
+                + np.asarray(b.energy_simulation.heating_demand_without_control, dtype=float)
+                for b in getattr(core, "buildings", [])])
         self.state_space = self._build_state_space()
         self._last_observations: Dict[str, np.ndarray] = {}
 

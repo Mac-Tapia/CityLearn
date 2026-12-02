@@ -362,6 +362,9 @@ def main() -> int:
         exact.rebuild_buffers(runner, exact_checkpoint["replay_chunks"], stored["buffers"])
         exact.restore_runner(runner, stored)
         exact_resume_info = episode_resume.restore_common(exact_checkpoint, matd3_optimizer_specs)
+        # SPEC-015 D-M3-23: the buffer holds the transitions now; the decompressed chunks were a second copy
+        # of the replay kept for the whole run, beyond the attempt's RAM reservation.
+        exact_checkpoint.pop("replay_chunks", None)
         exact_episode = int(exact_checkpoint["episode"])
         chunk_sizes = list(stored["replay_chunk_sizes"])
         print(f"[matd3] exact resume: state of episode {exact_episode} restored "
@@ -443,13 +446,20 @@ def main() -> int:
                     # D-M3-14: after run() wrote this episode's series, logs and models.
                     chunk_sizes.append(min(int(next(iter(replay_tracker.inserted.values()))),
                                            int(all_args.buffer_size)))
-                    episode_resume.save_episode_checkpoint(
-                        output_dir, algorithm=exact.ALGORITHM, episode=exact_episode,
-                        modules=exact.policy_modules(runner), optimizer_specs=matd3_optimizer_specs,
-                        counters=exact.runner_counters(runner, replay_tracker, episode=exact_episode,
-                                                       env_resets=env_resets["count"], chunk_sizes=chunk_sizes),
-                        replay_chunk=replay_tracker.chunk(),
-                        replay_keep_last=exact.keep_last(chunk_sizes, all_args.buffer_size))
+                    try:
+                        episode_resume.save_episode_checkpoint(
+                            output_dir, algorithm=exact.ALGORITHM, episode=exact_episode,
+                            modules=exact.policy_modules(runner), optimizer_specs=matd3_optimizer_specs,
+                            counters=exact.runner_counters(runner, replay_tracker, episode=exact_episode,
+                                                           env_resets=env_resets["count"], chunk_sizes=chunk_sizes),
+                            replay_chunk=replay_tracker.chunk(),
+                            replay_keep_last=exact.keep_last(chunk_sizes, all_args.buffer_size))
+                    except Exception as resume_exc:  # noqa: BLE001 - keep training (SPEC-015 D-M3-23, as MAAC)
+                        # Later chunks would leave this episode out, so checkpoints stop; the last good manifest
+                        # stays valid and a cut resumes from it instead of losing the whole attempt as salvage.
+                        write_exact_checkpoints = False
+                        error = f"ep {exact_episode}: {type(resume_exc).__name__}: {resume_exc}"
+                        print(f"[matd3] exact-resume checkpoint failed ({error})", flush=True)
             dump_path = os.environ.get(exact.DUMP_REPLAY_ENV)
             if dump_path:
                 exact.dump_replay(runner, dump_path)

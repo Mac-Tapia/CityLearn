@@ -352,6 +352,9 @@ def main() -> int:
         )
         if indices != {"filled_i": int(counters["filled_i"]), "curr_i": int(counters["curr_i"])}:
             raise episode_resume.EpisodeResumeError(f"rebuilt buffer indices {indices} differ from {counters}")
+        # SPEC-015 D-M3-23: the buffer holds the transitions now; the decompressed chunks were a second copy
+        # of the replay kept for the whole run, beyond the attempt's RAM reservation.
+        exact_checkpoint.pop("replay_chunks", None)
         t = int(counters["t"])
         replay_total = int(counters["replay_total"])
         model.niter = int(counters["niter"])

@@ -278,6 +278,7 @@ from citylearn.building import DynamicsBuilding  # noqa: E402
 from citylearn.dynamics import Dynamics  # noqa: E402
 
 DEFAULT_INDOOR_RH_PCT = 50.0     # NTS 110/119 Table 6 midpoint of 45-60 % (D-V6-17), as hvac_norms indoor_design
+DEFAULT_COMFORT_BAND_C = 2.0     # CityLearn EnergySimulation default comfort band, the one the reward uses (D-V6-53)
 
 
 class ISO13790Dynamics(Dynamics):
@@ -330,6 +331,10 @@ class ISO13790Building(DynamicsBuilding):
                     max_electric_power=electric_power)
             else:
                 demand = 0.0
+            # SPEC-015 D-M3-23: a thermostat stops the unit at the lower edge of the comfort band; without it the
+            # full nominal power drove the 5R1C air to -24 C (probe of 2026-12-02, Building_1). Pre-cooling down
+            # to that edge stays a flexibility the agents can use.
+            demand = min(demand, self._thermostat_limit_kwh())
             stored = np.float32(demand)              # the series is float32: never round above the device output
             if float(stored) > demand:
                 stored = np.nextafter(stored, np.float32(0.0))
@@ -338,7 +343,8 @@ class ISO13790Building(DynamicsBuilding):
     def update_heating_demand(self, action: float):
         """Iquitos buildings have no heating (SPEC-016); the heating demand stays at its data value."""
 
-    def update_indoor_dry_bulb_temperature(self):
+    def _drivers(self):
+        """(outdoor air C, internal gains W, solar gains W, latent load W) of the current step."""
         d, t = self.dynamics, self.time_step
         weather, sim = self.weather, self.energy_simulation
         theta_e = float(weather.outdoor_dry_bulb_temperature[t])
@@ -348,12 +354,42 @@ class ISO13790Building(DynamicsBuilding):
                                                     + weather.direct_solar_irradiance[t])
         latent = latent_scalar_w(theta_e, float(weather.outdoor_relative_humidity[t]), occupants,
                                  pressure_kpa=d.pressure_kpa, ventilation_m3_s=d.ventilation_m3_s, w_in=d.w_in)
+        return theta_e, phi_int, phi_sol, latent
+
+    def _thermostat_limit_kwh(self) -> float:
+        """Thermal kWh that cover the latent load and bring the air to set point - comfort band, no further."""
+        d, t = self.dynamics, self.time_step
+        band = getattr(self.energy_simulation, 'comfort_band', None)
+        band = float(band[t]) if band is not None and t < len(band) and np.isfinite(band[t]) and band[t] > 0 \
+            else DEFAULT_COMFORT_BAND_C
+        floor = d.set_point - band
+        theta_e, phi_int, phi_sol, latent = self._drivers()
+        free, _ = d.network.air(d.theta_m, theta_e, phi_int, phi_sol, 0.0)
+        sensible = 0.0
+        if free > floor:
+            probe = 10.0*d.params.a_f            # ISO 13790 C.4: the air node is affine in phi_hc
+            heated, _ = d.network.air(d.theta_m, theta_e, phi_int, phi_sol, probe)
+            sensible = probe*(free - floor)/(heated - free)
+        # The as-billed operation is the building's own thermostat: it is never cut (a full as-billed year of
+        # train_2023 cooled B3, B5, B9, B11, B12 and B17 beyond the set point edge in unoccupied operating hours).
+        as_billed = float(self.energy_simulation.cooling_demand_without_control[t])
+        return max(as_billed, (latent + max(0.0, sensible))/1000.0)
+
+    def update_indoor_dry_bulb_temperature(self):
+        d, t = self.dynamics, self.time_step
+        sim = self.energy_simulation
+        theta_e, phi_int, phi_sol, latent = self._drivers()
         sensible = max(0.0, float(sim.cooling_demand[t])*1000.0 - latent)
         if sensible <= NO_COOLING_W:
             theta_air, d.theta_m = _no_cooling(d.network, d.opened_network, d.theta_m, theta_e, phi_int, phi_sol)
         else:
             theta_air, d.theta_m = d.network.air(d.theta_m, theta_e, phi_int, phi_sol, -sensible)
         sim.indoor_dry_bulb_temperature[t] = theta_air
+        # SPEC-015 D-M3-23: the agents observe, and the comfort penalty prices, the step after this one, whose
+        # slot still held the uncontrolled data temperature; it starts at the air the control left (the next
+        # update overwrites it with that step's own result).
+        if t + 1 < len(sim.indoor_dry_bulb_temperature):
+            sim.indoor_dry_bulb_temperature[t + 1] = theta_air
 
 
 def as_billed_cooling_action(building) -> float:
@@ -363,6 +399,10 @@ def as_billed_cooling_action(building) -> float:
     t = building.time_step
     demand = float(building.energy_simulation.cooling_demand_without_control[t])
     device = building.cooling_device
-    full = float(device.get_max_output_power(building.weather.outdoor_dry_bulb_temperature[t], heating=False,
-                                             max_electric_power=device.nominal_power))
+    # SPEC-015 D-M3-23: the full output of the unit is COP x nominal power. get_max_output_power subtracts the
+    # device's consumption already recorded at this step, which after a reset still held the last episode's value:
+    # at hour 0 the fraction came out too high and Building_11 got 368.28 kWh for 289.71 billed.
+    cop = float(np.asarray(device.get_cop(building.weather.outdoor_dry_bulb_temperature[t], heating=False),
+                           dtype=float).reshape(-1)[0])
+    full = cop*float(device.nominal_power)
     return 0.0 if full <= 0.0 else min(1.0, max(0.0, demand/full))

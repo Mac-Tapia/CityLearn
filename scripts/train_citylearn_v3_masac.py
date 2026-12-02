@@ -705,10 +705,13 @@ def main() -> int:
         # restarts the epoch count on a shorter run and keeps its weights-only behaviour, without checkpoints.
         checkpoints_enabled = learner is not None and not resume_plan.get("active")
         digest_replay = os.environ.get(REPLAY_DIGEST_ENV) == "1"
+        checkpoint_failure = {}
 
         def checkpoint_epoch(episode, train_steps, epsilon, episode_batch):
             # Called after the epoch's updates and their save_model files, and after the adapter flushed the
             # episode's timeseries/trace rows, so the checkpoint's artifact index ends at this boundary.
+            if checkpoint_failure:
+                return   # later chunks would leave the failed episode out; the last good manifest stays valid
             counters = {
                 "signature": resume_signature,
                 "train_steps": int(train_steps),
@@ -724,12 +727,19 @@ def main() -> int:
             }
             if digest_replay:
                 counters["replay_digest"] = replay_digest(buffer)
-            save_episode_checkpoint(
-                output_dir, algorithm="MASAC", episode=int(episode),
-                modules=masac_resume_modules(learner), optimizer_specs=masac_optimizer_specs,
-                counters=counters, replay_chunk=replay_chunk(buffer, episode_batch),
-                replay_keep_last=int(buffer.size),
-            )
+            try:
+                save_episode_checkpoint(
+                    output_dir, algorithm="MASAC", episode=int(episode),
+                    modules=masac_resume_modules(learner), optimizer_specs=masac_optimizer_specs,
+                    counters=counters, replay_chunk=replay_chunk(buffer, episode_batch),
+                    replay_keep_last=int(buffer.size),
+                )
+            except Exception as resume_exc:  # noqa: BLE001 - keep training (SPEC-015 D-M3-23, as MAAC)
+                # A failed save (full disk, a vanished file) ended the whole attempt as salvage and lost every
+                # episode trained; training goes on and a cut resumes from the last good manifest.
+                checkpoint_failure["error"] = f"ep {int(episode)}: {type(resume_exc).__name__}: {resume_exc}"
+                hyperparameters["exact_resume_checkpoint_error"] = checkpoint_failure["error"]
+                print(f"[masac] exact-resume checkpoint failed ({checkpoint_failure['error']})", flush=True)
 
         start_epoch, start_train_steps, start_epsilon = 0, 0, None
         if exact_resume:

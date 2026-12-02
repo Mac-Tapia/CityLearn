@@ -90,6 +90,10 @@ class ChargerClassAggregator:
 
     def _features(self, index: int, kind: str, chargers: list) -> List[float]:
         t = self.base.time_step
+        # SPEC-015 D-M3-23: the observation follows the step, so soc[t] of a connected vehicle is not written yet
+        # (it was 0 for every vehicle, in the 4 MADRL); its SOC is the last one simulated, the index CityLearn
+        # itself observes (internal/building_ops.py update_ev_charger_observations, max(t - 1, 0)).
+        soc_t = max(t - 1, 0)
         connected, incoming, socs, pending, departures = 0, 0, [], 0.0, []
         for charger in chargers:
             sim = charger.charger_simulation
@@ -97,7 +101,7 @@ class ChargerClassAggregator:
             ev = getattr(charger, 'connected_electric_vehicle', None)
             if state == 1 and ev is not None:
                 connected += 1
-                soc = float(ev.battery.soc[t]) if t < len(ev.battery.soc) else float(ev.battery.soc[-1])
+                soc = float(ev.battery.soc[soc_t]) if soc_t < len(ev.battery.soc) else float(ev.battery.soc[-1])
                 socs.append(soc)
                 required = float(sim.electric_vehicle_required_soc_departure[t])
                 pending += max(0.0, required - soc)*float(ev.battery.capacity)

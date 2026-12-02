@@ -15,7 +15,7 @@ and displacing thermal generation), flexibility on the bidirectional district
 net power (|P| peak, |dP| ramp). The store-or-export decision is left to the
 weighted E1/E2/E3 compromise under the team_mean common payoff.
 """
-from typing import Any, List, Mapping, Tuple, Union
+from typing import Any, List, Mapping, Sequence, Tuple, Union
 
 import numpy as np
 
@@ -187,6 +187,10 @@ _CITYLEARN_V3_BASE_PROFILE = {
     "peak_reference_kw": 25.0,
     "ramp_reference_kw": 15.0,
     "import_reference_kwh": 20.0,
+    # SPEC-015 D-M3-23: each building's import and peak references grow by max(1, q / import_reference_kwh), q this
+    # quantile of its own uncontrolled load (base + cooling + heating, citylearn.dec_pomdp) in the loaded split. With one 20 kWh reference for every building the
+    # carbon and cost terms of B1, B6, B10, B11 and B12 sat at term_bound in 88-100 % of the train_2023 hours.
+    "building_reference_quantile": 0.95,
     "term_bound": 4.0,
     "bess_cycle_weight": 0.10,
     "bess_cycle_scale": 0.05,
@@ -246,7 +250,46 @@ class CityLearnV3MADRLRewardFunction(Electric_Vehicles_Reward_Function):
         self._last_district_power = None
         self._last_component_breakdown = {}
         self._last_bess_socs: dict = {}
+        self._building_scales: List[float] = []
         self._reset_day()
+
+    def set_building_load_series(self, loads: Sequence[Any]) -> List[float]:
+        """Per-building reference scales from each building's uncontrolled load series (SPEC-015 D-M3-23).
+
+        Called by the v3 Dec-POMDP with the series of the loaded split (the training split while training), so the
+        references come from the data of any building and place, never from a constant tuned to one site.
+        """
+        quantile = float(self.profile.get("building_reference_quantile", 0.95))
+        reference = max(float(self.profile.get("import_reference_kwh", 20.0)), ZERO_DIVISION_PLACEHOLDER)
+        scales = []
+        for series in loads:
+            values = np.asarray(series, dtype=float).reshape(-1)
+            values = values[np.isfinite(values)]
+            level = float(np.quantile(values, quantile)) if values.size else 0.0
+            scales.append(max(1.0, level / reference))
+        self._building_scales = scales
+        return list(scales)
+
+    def attach_buildings(self, buildings: Sequence[Any]) -> None:
+        """The buildings whose per-step uncontrolled reference the delta terms use (SPEC-015 D-M3-23)."""
+        self._buildings = list(buildings)
+
+    def _baseline_net(self, index: int, observation: Mapping[str, Any], net_value: float) -> float:
+        """evaluate_v2's baseline of the step (citylearn.v3.baseline); the observation-only fallback without it."""
+        buildings = getattr(self, "_buildings", None)
+        if buildings and index < len(buildings):
+            from citylearn.v3.baseline import uncontrolled_net_kwh
+            building = buildings[index]
+            return uncontrolled_net_kwh(building, int(building.time_step))
+        return net_value - sum(
+            self._safe_float(observation.get(key), 0.0)
+            for key in ("cooling_storage_electricity_consumption", "heating_storage_electricity_consumption",
+                        "dhw_storage_electricity_consumption", "electrical_storage_electricity_consumption")
+        ) - sum(self._safe_float(d.get("last_charged_kwh"), 0.0)
+                for d in (observation.get("electric_vehicles_chargers_dict") or {}).values())
+
+    def _building_scale(self, index: int) -> float:
+        return self._building_scales[index] if index < len(self._building_scales) else 1.0
 
     def _reset_day(self):
         self._day_max = 0.0
@@ -313,6 +356,7 @@ class CityLearnV3MADRLRewardFunction(Electric_Vehicles_Reward_Function):
             "hierarchy_levels": dict(CITYLEARN_V3_HIERARCHY_LEVELS),
             "axis_priority_order": list(CITYLEARN_V3_AXIS_PRIORITY_ORDER.get(self.scenario, ())),
             "profile": dict(self.profile),
+            "building_reference_scales": list(self._building_scales),
             "aggregation": "local_terms; team payoff applied by CityLearnDecPOMDPEnv.reward_aggregation",
             "base_reward": "CityLearnV3MADRLRewardFunction",
             "not_using_marl_base_weights": True,
@@ -537,16 +581,13 @@ class CityLearnV3MADRLRewardFunction(Electric_Vehicles_Reward_Function):
             import_kwh = max(net_value, 0.0)
             price = max(self._safe_float(observation.get("electricity_pricing")), 0.0)
             carbon = max(self._safe_float(observation.get("carbon_intensity")), 0.0)
-            # Per-step CityLearn baseline of evaluate_v2 (WITHOUT_STORAGE_BUT_WITH_PV):
-            # net minus storage and EV charger consumption of the same step.
-            baseline_net = net_value - sum(
-                self._safe_float(observation.get(key), 0.0)
-                for key in ("cooling_storage_electricity_consumption", "heating_storage_electricity_consumption",
-                            "dhw_storage_electricity_consumption", "electrical_storage_electricity_consumption")
-            ) - sum(self._safe_float(d.get("last_charged_kwh"), 0.0)
-                    for d in (observation.get("electric_vehicles_chargers_dict") or {}).values())
-            carbon_scale = import_reference * self.carbon_reference
-            cost_scale = import_reference * self.price_reference
+            # SPEC-015 D-M3-23: the per-step baseline of evaluate_v2 for this building (WITHOUT_STORAGE_AND_PARTIAL_
+            # LOAD_BUT_WITH_PV for a DynamicsBuilding): without storage and charger flexibility, with the as-billed
+            # cooling, so the agent's air conditioning, BESS and EV all count in the delta terms as in the KPIs.
+            baseline_net = self._baseline_net(i, observation, net_value)
+            building_scale = self._building_scale(i)
+            carbon_scale = import_reference * building_scale * self.carbon_reference
+            cost_scale = import_reference * building_scale * self.price_reference
             # SPEC-016 D-V6-8: demand charge of the step, from the bill state of the v3 layer (citylearn.v3.bill).
             demand_rate = observation.get("bill_demand_usd_kw_month")
             bill_applicable = demand_rate is not None
@@ -567,7 +608,7 @@ class CityLearnV3MADRLRewardFunction(Electric_Vehicles_Reward_Function):
                                (net_value - baseline_net) * price / cost_scale, step_cost_w),
                 # P-V6-24: normalized as daily_peak, kW increment / peak_reference_kw (the USD value / the generic
                 # cost scale would saturate above about 1.2 kW and make the term binary).
-                "cost_peak_billing": (peak_billing, peak_increment_kw / peak_reference, step_cost_w),
+                "cost_peak_billing": (peak_billing, peak_increment_kw / (peak_reference * building_scale), step_cost_w),
                 "cost_price_signal": (0.0, 0.0, step_cost_w),
             }
             building_terms = {}

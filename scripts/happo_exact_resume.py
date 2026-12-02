@@ -155,13 +155,19 @@ def install_episode_checkpoints(runner, output_dir: Path, *, start_episode: int,
         log_file = getattr(getattr(runner, 'logger', None), 'log_file', None)
         if log_file is not None:
             log_file.flush()
-        episode_resume.save_episode_checkpoint(
-            output_dir, algorithm=ALGORITHM, episode=completed['episodes'], modules=modules_of(runner),
-            optimizer_specs=harl_optimizer_specs(runner),
-            counters={'episode': completed['episodes'], 'target_episodes': int(target_episodes),
-                      'fingerprint': dict(fingerprint), 'tracker': _tracker_state(adapter),
-                      'rollout_carry': _carry_state(runner), 'adapter': _adapter_state(adapter)},
-            replay_chunk=None)
+        try:
+            episode_resume.save_episode_checkpoint(
+                output_dir, algorithm=ALGORITHM, episode=completed['episodes'], modules=modules_of(runner),
+                optimizer_specs=harl_optimizer_specs(runner),
+                counters={'episode': completed['episodes'], 'target_episodes': int(target_episodes),
+                          'fingerprint': dict(fingerprint), 'tracker': _tracker_state(adapter),
+                          'rollout_carry': _carry_state(runner), 'adapter': _adapter_state(adapter)},
+                replay_chunk=None)
+        except Exception as exc:  # noqa: BLE001 - keep training (SPEC-015 D-M3-23)
+            # On-policy HAPPO has no replay chunks: the next episode's checkpoint is complete on its own, and
+            # until then a cut resumes from the last good manifest instead of losing the attempt as salvage.
+            print(f"[happo] exact-resume checkpoint failed (ep {completed['episodes']}: "
+                  f"{type(exc).__name__}: {exc})", flush=True)
 
     runner.after_update = after_update_with_checkpoint
 

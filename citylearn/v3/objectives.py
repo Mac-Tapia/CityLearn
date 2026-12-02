@@ -524,6 +524,32 @@ def building_objective_kpi_rows(frame: pd.DataFrame) -> List[Dict[str, Any]]:
     return rows
 
 
+def service_measures(env, ev_departure_success_rate: Optional[float] = None) -> Dict[str, Any]:
+    """Comfort and EV service of a run, the feasibility measures of the selection (SPEC-015 D-M3-23).
+
+    ``discomfort_hot_proportion``: share of the occupied hours with a cooling set point in which the indoor air is
+    above set point + comfort band, over all buildings, the definition the v3 reward's comfort term prices
+    (D-V6-53). ``ev_departure_success_rate``: CityLearn's evaluate_v2 rate of departures with the required SOC.
+    None when not applicable (no such hour, no departure).
+    """
+    hot, hours = 0, 0
+    for building in getattr(env, "buildings", []):
+        sim = building.energy_simulation
+        end = int(building.time_step) + 1
+        indoor = np.asarray(sim.indoor_dry_bulb_temperature[:end], dtype=float)
+        set_point = np.asarray(sim.indoor_dry_bulb_temperature_cooling_set_point[:end], dtype=float)
+        band = np.asarray(getattr(sim, "comfort_band", np.full(end, 2.0))[:end], dtype=float)
+        occupants = (np.asarray(sim.occupant_count[:end], dtype=float) if getattr(sim, "occupant_count", None)
+                     is not None else np.zeros(end))
+        applicable = (set_point > 0.0) & (occupants > 0.0) & np.isfinite(indoor)
+        hours += int(applicable.sum())
+        hot += int((applicable & (indoor > set_point + band)).sum())
+    rate = None if ev_departure_success_rate is None or not np.isfinite(ev_departure_success_rate) \
+        else float(ev_departure_success_rate)
+    return {"discomfort_hot_proportion": (hot / hours) if hours else None, "occupied_cooling_hours": hours,
+            "ev_departure_success_rate": rate}
+
+
 def evaluate_objectives(env) -> Dict[str, Any]:
     """Evaluate thesis objectives for a completed or partial CityLearn episode.
 
@@ -594,4 +620,5 @@ def evaluate_objectives(env) -> Dict[str, Any]:
         "building_axis_kpis": building_kpis,
         "building_objective_kpis": building_rows,
         "building_count": len(building_kpis),
+        "service": service_measures(citylearn_env, all_values.get("ev_departure_success_rate")),
     }
