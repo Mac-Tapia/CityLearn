@@ -3,6 +3,7 @@ import pandas as pd
 import pytest
 
 from glob import glob
+from pathlib import Path
 
 pytest.importorskip("gymnasium")
 
@@ -32,7 +33,9 @@ def _find_transition(from_state: int):
 @pytest.mark.parametrize("from_state", [2, 3])
 def test_ev_soc_matches_dataset_on_arrival(from_state: int):
     csv_path, transition_index = _find_transition(from_state)
-    charger_id = csv_path.split("/")[-1].replace(".csv", "")
+    # Path(...).stem is separator-agnostic: on Windows glob() returns "...\charger_x_y.csv",
+    # so split("/") left the dataset folder in the id and no charger matched (AUD-CLTEST).
+    charger_id = Path(csv_path).stem
 
     env = CityLearnEnv(SCHEMA_PATH, central_agent=True, random_seed=0)
     env.reset()
@@ -103,7 +106,9 @@ def test_ev_kpi_evaluation_with_evs_and_chargers():
 
 def test_ev_current_soc_overrides_arrival_estimate_when_present():
     csv_path, transition_index = _find_transition(2)
-    charger_id = csv_path.split("/")[-1].replace(".csv", "")
+    # Path(...).stem is separator-agnostic: on Windows glob() returns "...\charger_x_y.csv",
+    # so split("/") left the dataset folder in the id and no charger matched (AUD-CLTEST).
+    charger_id = Path(csv_path).stem
 
     env = CityLearnEnv(SCHEMA_PATH, central_agent=True, random_seed=0)
     env.reset()

@@ -239,6 +239,24 @@ def _train_actor(self: Any, batch: dict[str, Any], max_episode_len: int, actor_s
     self.soft_update()
 
 
+def discrete_target_entropy(levels: Any, *, eps_start: float, eps_min: float, eps_now: float) -> Any:
+    """SPEC-015 D-M3-24: target entropy per agent of the discrete SAC temperature (Christodoulou 2019).
+
+    ``levels`` holds the available levels of every branch (..., K). Per branch the target is annealed with
+    epsilon from 0.98 log(levels) (near uniform, Christodoulou 2019) to the entropy of the min_epsilon-greedy
+    policy (Xu et al. 2021 anneal the discrete target): one level with 1 - eps + eps/L, the others eps/L. A
+    branch with one level has entropy 0. Returns the sum over the branches (...).
+    """
+    levels = levels.clamp(min=1.0)
+    start = 0.98 * torch.log(levels)
+    p_max = 1.0 - eps_min + eps_min / levels
+    p_other = eps_min / levels
+    floor_eps = -(p_max * torch.log(p_max) + (levels - 1.0) * p_other * torch.log(p_other.clamp(min=1e-12)))
+    floor_eps = torch.where(levels > 1.0, floor_eps, torch.zeros_like(floor_eps))
+    frac = min(1.0, max(0.0, (eps_start - eps_now) / max(eps_start - eps_min, 1e-12)))
+    return ((1.0 - frac) * start + frac * floor_eps).sum(dim=-1)
+
+
 def _train_critic(self: Any, batch: dict[str, Any], max_episode_len: int, train_step: int, epsilon=None):
     batch = _prepare_batch(self, batch)
     episode_num = batch["o"].shape[0]
@@ -285,8 +303,23 @@ def _train_critic(self: Any, batch: dict[str, Any], max_episode_len: int, train_
     actions_prob = torch.stack(actions_prob, dim=1)
     log_prob_pi = torch.stack(actions_logprobs, dim=1)
 
-    target_entropy = -1.0 * self.n_actions
-    if self.args.auto_entropy is True:
+    if getattr(self.args, "target_entropy_mode", "author") == "discrete_annealed" and self.args.auto_entropy is True:
+        # SPEC-015 D-M3-24: SAC for discrete actions (Christodoulou 2019). The temperature follows
+        # d/dlog_alpha = H(pi) - H_target, with H_target = sum over the branches of the agent of a fraction of
+        # log(available levels): 0.98 at the start, annealed with epsilon down to the entropy of the author's
+        # min_epsilon-greedy policy (one level with 1 - eps + eps/L, the others eps/L).
+        k, l = _branches(self)
+        avail_next = avail_u.reshape(episode_num, -1, self.n_agents, k, l)[:, :max_episode_len].float()
+        levels = avail_next.sum(dim=-1).clamp(min=1.0)                              # (ep, T, agents, K)
+        eps_start = float(self.args.epsilon)
+        target = discrete_target_entropy(levels, eps_start=eps_start, eps_min=float(self.args.min_epsilon),
+                                         eps_now=float(getattr(self, "exploration_epsilon", eps_start)))
+        entropy = -(actions_prob * log_prob_pi).sum(dim=-1)                          # (ep, T, agents)
+        alpha_loss = ((self.log_alpha * (entropy - target).detach()) * mask).sum() / mask.sum()
+        self.last_policy_entropy = float(((entropy.detach() * mask).sum() / mask.sum()).cpu())
+        self.last_target_entropy = float(((target * mask).sum() / mask.sum()).cpu())
+    elif self.args.auto_entropy is True:
+        target_entropy = -1.0 * self.n_actions
         alpha_loss = (
             torch.sum(
                 actions_prob.detach() * (-self.log_alpha * (log_prob_pi + target_entropy).detach()),
@@ -294,6 +327,7 @@ def _train_critic(self: Any, batch: dict[str, Any], max_episode_len: int, train_
             )
             * mask
         ).sum() / mask.sum()
+    if self.args.auto_entropy is True:
         self.alpha_optimizer.zero_grad()
         alpha_loss.backward()
         self.alpha_optimizer.step()
@@ -551,6 +585,11 @@ def run_masac_epochs(runner: Any, num: int, *, start_epoch: int = 0, train_steps
         for episode_idx in range(args.n_episodes):
             episode, _, _ = runner.rolloutWorker.generate_episode(episode_idx, evaluate=False, epsilon=epsilon)
             episodes.append(episode)
+            if args.epsilon_anneal_scale == 'step':
+                # SPEC-015 D-M3-24: the worker annealed epsilon at every step of the episode; the next episode
+                # continues from there (the author's loop passed its per-epoch local again and restarted at 0.5).
+                epsilon = runner.rolloutWorker.epsilon
+        runner.qmix_pg_learner.exploration_epsilon = epsilon   # anneals the discrete target entropy (D-M3-24)
         episode_batch = episodes[0]
         episodes.pop(0)
         for episode in episodes:
@@ -563,6 +602,14 @@ def run_masac_epochs(runner: Any, num: int, *, start_epoch: int = 0, train_steps
             runner.qmix_pg_learner.train_critic(mini_batch, args.episode_limit, train_steps)
             train_steps += 1
             runner.qmix_pg_learner.train_actor(mini_batch, args.episode_limit, args.actor_sample_times)
+        learner = runner.qmix_pg_learner
+        alpha = learner.alpha
+        record = {'epoch': epoch + 1, 'epsilon': float(epsilon),
+                  'alpha': float(alpha.detach().cpu()) if torch.is_tensor(alpha) else float(alpha),
+                  'policy_entropy': getattr(learner, 'last_policy_entropy', None),
+                  'target_entropy': getattr(learner, 'last_target_entropy', None)}
+        runner.exploration_log = getattr(runner, 'exploration_log', []) + [record]
+        print(f"[masac] exploration {record}", flush=True)   # SPEC-015 D-M3-24: visible in child.log
         if on_epoch_end is not None:
             on_epoch_end(epoch + 1, train_steps, epsilon, episode_batch)
     runner.plt(num)

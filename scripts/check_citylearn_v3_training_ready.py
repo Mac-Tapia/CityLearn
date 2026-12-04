@@ -101,7 +101,7 @@ def _citylearn_v3_smoke(schema_path: Optional[str] = None, scenario: Optional[st
 
     try:
         observations, infos = env.reset(seed=0)
-        ev_action_bounds = _ev_action_bounds_summary(env)
+        ev_action_bounds = _ev_action_bounds_summary(env, _schema_ev_charger_counts(schema_path))
         actions = {
             agent: np.zeros(env.action_space(agent).shape, dtype=np.float32)
             for agent in env.possible_agents
@@ -127,7 +127,24 @@ def _citylearn_v3_smoke(schema_path: Optional[str] = None, scenario: Optional[st
         env.close()
 
 
-def _ev_action_bounds_summary(env: Any) -> Dict[str, Any]:
+def _schema_ev_charger_counts(schema_path: Optional[str] = None) -> Dict[str, int]:
+    """Bidirectional and charge-only charger counts declared by the schema the environment was built from."""
+    from citylearn.dec_pomdp import DEFAULT_17_BUILDING_EV_SCHEMA, resolve_citylearn_schema_path
+
+    resolved = Path(resolve_citylearn_schema_path(schema_path or DEFAULT_17_BUILDING_EV_SCHEMA))
+    with resolved.open("r", encoding="utf-8") as f:
+        schema = json.load(f)
+    counts = {"bidirectional": 0, "charge_only": 0}
+    for building in schema.get("buildings", {}).values():
+        if not building.get("include", True):
+            continue
+        for charger in (building.get("chargers") or {}).values():
+            discharge = float((charger.get("attributes") or {}).get("max_discharging_power", 0.0) or 0.0)
+            counts["bidirectional" if discharge > 0.0 else "charge_only"] += 1
+    return counts
+
+
+def _ev_action_bounds_summary(env: Any, expected: Optional[Dict[str, int]] = None) -> Dict[str, Any]:
     citylearn_env = getattr(env, "env", env)
     buildings = getattr(citylearn_env, "buildings", [])
     errors: list[str] = []
@@ -168,10 +185,15 @@ def _ev_action_bounds_summary(env: Any) -> Dict[str, Any]:
                         f"{getattr(building, 'name', 'building')}/{charger_id}: charge-only action low={low_limit}, expected=0.0"
                     )
 
-    if bidirectional_action_count != 31:
-        errors.append(f"environment: bidirectional EV actions={bidirectional_action_count}, expected=31")
-    if charge_only_action_count != 154:
-        errors.append(f"environment: charge-only EV actions={charge_only_action_count}, expected=154")
+    # The expected counts come from the schema (31/154 in the 17-building library dataset, 62/78 in
+    # iquitos_v6_trial14): the environment must expose one action per declared charger with its direction.
+    if expected is not None:
+        if bidirectional_action_count != expected["bidirectional"]:
+            errors.append(f"environment: bidirectional EV actions={bidirectional_action_count}, "
+                          f"expected={expected['bidirectional']} (schema)")
+        if charge_only_action_count != expected["charge_only"]:
+            errors.append(f"environment: charge-only EV actions={charge_only_action_count}, "
+                          f"expected={expected['charge_only']} (schema)")
 
     if errors:
         raise RuntimeError("; ".join(errors[:20]))
@@ -224,6 +246,11 @@ def _schema_dataset_integrity(schema_path: Optional[str] = None) -> Dict[str, An
         "electricity_pricing_predicted_3",
     ]
 
+    # Required leading columns of the CityLearn v2 standard. Later dataset versions append columns
+    # (iquitos_v6: occupant_count, cooling set point, electric_vehicle_trip_kwh); those are accepted and reported.
+    def leading(header: list[str], required: list[str]) -> bool:
+        return list(header[:len(required)]) == required
+
     def csv_header_and_rows(path: Path) -> tuple[list[str], int]:
         with path.open("r", encoding="utf-8-sig", newline="") as f:
             reader = csv.reader(f)
@@ -244,6 +271,8 @@ def _schema_dataset_integrity(schema_path: Optional[str] = None) -> Dict[str, An
     non_camioneta_v2g_charger_count = 0
     charger_active_session_count = 0
     pricing_files: set[str] = set()
+    extra_building_columns: set[str] = set()
+    extra_charger_columns: set[str] = set()
 
     for building_name, building in sorted(buildings.items()):
         energy_file = dataset_dir / str(building.get("energy_simulation", ""))
@@ -251,8 +280,9 @@ def _schema_dataset_integrity(schema_path: Optional[str] = None) -> Dict[str, An
             errors.append(f"{building_name}: missing energy_simulation {energy_file.name}")
         else:
             header, rows = csv_header_and_rows(energy_file)
-            if header != building_columns:
+            if not leading(header, building_columns):
                 errors.append(f"{building_name}: invalid building CSV columns")
+            extra_building_columns.update(header[len(building_columns):])
             if rows != expected_rows:
                 errors.append(f"{building_name}: rows={rows}, expected={expected_rows}")
 
@@ -274,25 +304,31 @@ def _schema_dataset_integrity(schema_path: Optional[str] = None) -> Dict[str, An
             charger_file = dataset_dir / str(charger.get("charger_simulation", ""))
             attrs = charger.get("attributes", {})
             hardware = charger.get("hardware", {})
-            ev_type = str(hardware.get("ev_type", "") or "").strip().lower()
+            # v5 library dataset: hardware.ev_type == "camioneta" with v2g_* fields.
+            # iquitos_v6: hardware.vehicle_class == "pickup" with direction "v2b_through_v2l" (D-V6-45).
+            legacy = "ev_type" in hardware
+            ev_type = str(hardware.get("ev_type" if legacy else "vehicle_class", "") or "").strip().lower()
             max_discharge = float(attrs.get("max_discharging_power", 0.0) or 0.0)
             if max_discharge > 0.0:
                 v2g_charger_count += 1
-            if ev_type == "camioneta":
+            if ev_type in {"camioneta", "pickup"}:
                 camioneta_charger_count += 1
                 if max_discharge > 0.0:
                     camioneta_v2g_charger_count += 1
                 else:
-                    errors.append(f"{building_name}/{charger_name}: camioneta charger is not V2G-enabled")
-                if hardware.get("v2g_capable") is not True:
-                    errors.append(f"{building_name}/{charger_name}: camioneta charger missing v2g_capable=true")
-                if hardware.get("power_flow_direction") != "bidirectional_v2g":
-                    errors.append(f"{building_name}/{charger_name}: camioneta charger is not bidirectional_v2g")
-                if float(hardware.get("v2g_max_export_power_kw", 0.0) or 0.0) != max_discharge:
-                    errors.append(f"{building_name}/{charger_name}: camioneta V2G export power does not match max_discharging_power")
+                    errors.append(f"{building_name}/{charger_name}: {ev_type} charger is not bidirectional")
+                if legacy:
+                    if hardware.get("v2g_capable") is not True:
+                        errors.append(f"{building_name}/{charger_name}: camioneta charger missing v2g_capable=true")
+                    if hardware.get("power_flow_direction") != "bidirectional_v2g":
+                        errors.append(f"{building_name}/{charger_name}: camioneta charger is not bidirectional_v2g")
+                    if float(hardware.get("v2g_max_export_power_kw", 0.0) or 0.0) != max_discharge:
+                        errors.append(f"{building_name}/{charger_name}: camioneta V2G export power does not match max_discharging_power")
+                elif hardware.get("direction") != "v2b_through_v2l":
+                    errors.append(f"{building_name}/{charger_name}: pickup charger direction is not v2b_through_v2l")
             elif max_discharge > 0.0:
                 non_camioneta_v2g_charger_count += 1
-                errors.append(f"{building_name}/{charger_name}: non-camioneta charger has V2G discharge enabled")
+                errors.append(f"{building_name}/{charger_name}: non-pickup charger has V2G discharge enabled")
 
             if not charger_file.exists():
                 errors.append(f"{building_name}/{charger_name}: missing charger CSV {charger_file.name}")
@@ -300,9 +336,10 @@ def _schema_dataset_integrity(schema_path: Optional[str] = None) -> Dict[str, An
 
             with charger_file.open("r", encoding="utf-8-sig", newline="") as f:
                 reader = csv.DictReader(f)
-                if reader.fieldnames != charger_columns:
+                if not leading(list(reader.fieldnames or []), charger_columns):
                     errors.append(f"{building_name}/{charger_name}: invalid charger CSV columns")
                     continue
+                extra_charger_columns.update((reader.fieldnames or [])[len(charger_columns):])
 
                 rows = 0
                 states: set[int] = set()
@@ -391,10 +428,11 @@ def _schema_dataset_integrity(schema_path: Optional[str] = None) -> Dict[str, An
         errors.append("schema: no active EV actions")
     if charger_count == 0:
         errors.append("schema: no building chargers")
-    if camioneta_charger_count != 31:
-        errors.append(f"schema: camioneta chargers={camioneta_charger_count}, expected=31")
-    if camioneta_v2g_charger_count != 31:
-        errors.append(f"schema: camioneta V2G chargers={camioneta_v2g_charger_count}, expected=31")
+    # Every pickup (camioneta) charger is bidirectional and no other is: the counts follow the schema.
+    if camioneta_charger_count == 0:
+        errors.append("schema: no pickup (camioneta) chargers")
+    if camioneta_v2g_charger_count != camioneta_charger_count:
+        errors.append(f"schema: pickup V2G chargers={camioneta_v2g_charger_count}, expected={camioneta_charger_count}")
     if non_camioneta_v2g_charger_count != 0:
         errors.append(f"schema: non-camioneta V2G chargers={non_camioneta_v2g_charger_count}, expected=0")
     if charger_active_session_count == 0:
@@ -417,7 +455,9 @@ def _schema_dataset_integrity(schema_path: Optional[str] = None) -> Dict[str, An
         "active_ev_session_rows": charger_active_session_count,
         "active_ev_observations": active_ev_observations,
         "active_ev_actions": active_ev_actions,
-        "building_csv_structure": "12-column CityLearn standard",
+        "building_csv_structure": "12-column CityLearn standard prefix",
+        "extra_building_columns": sorted(extra_building_columns),
+        "extra_charger_columns": sorted(extra_charger_columns),
         "pricing_files": sorted(pricing_files),
         "pricing_ranges": pricing_ranges,
     }

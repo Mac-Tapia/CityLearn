@@ -49,7 +49,9 @@ def test_scenario_smoke_ev_battery_pv_none_mode(seconds_per_time_step: int):
             if terminated or truncated:
                 break
 
-        assert env.time_step == env.episode_time_steps - 1
+        # Fork contract (CityLearn commit 70ee386f, "fix(v3): an episode ends after its last hour"):
+        # an N-step episode takes N transitions and stops at time_step == N (was N - 1 upstream).
+        assert env.time_step == env.episode_time_steps
         assert len(env.electric_vehicles) > 0
         assert any(len(b.electric_vehicle_chargers) > 0 for b in env.buildings)
         assert any(b.electrical_storage.capacity > 0 for b in env.buildings)

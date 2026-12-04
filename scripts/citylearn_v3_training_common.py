@@ -693,8 +693,9 @@ def effective_matd3_per_policy_buffer_size(
 
     The marlbenchmark/off-policy ``MlpReplayBuffer`` allocates one
     ``MlpPolicyBuffer`` per policy when ``share_policy=False``. CityLearn v3
-    uses 17 decentralized actor policies, so a CLI ``--buffer-size 2000000`` would
-    otherwise allocate 17× that many transitions and OOM-kill the process.
+    uses one decentralized actor policy per agent (``num_agents``: 14 in
+    iquitos_v6_trial14, 17 up to trial13), so a CLI ``--buffer-size 2000000`` would
+    otherwise allocate ``num_agents``× that many transitions and OOM-kill the process.
     """
     total_buffer = max(1, int(total_buffer))
     num_agents = max(1, int(num_agents))
@@ -1250,7 +1251,7 @@ def count_csv_rows(path: Path) -> int:
 
 
 # Unwritten trace rows an adapter may hold before it appends them to data/trace.csv (D-M3-20): ~0.5 GiB of
-# 579-column rows, against ~6 GiB for the whole 8760-step episode of 17 agents.
+# 579-column rows, against ~6 GiB for the whole 8760-step episode of 17 agents (sized on the 17-building trial13).
 TRACE_FLUSH_ROWS = 10000
 
 
@@ -1916,13 +1917,17 @@ def _infer_rollout_threads(payload: Optional[Mapping[str, Any]]) -> int:
     return 1
 
 
+# HISTORICAL sizing (2026-12-03): the cap was derived for the retired Colab launcher, whose first phase ran
+# 3 HAPPO jobs next to the MASAC jobs. The current campaign CLI runs one phase [[HAPPO, MATD3, MAAC]]
+# (SPEC-015 D-M3-27); the HAPPO backend still applies the cap through clamp_happo_n_rollout_threads to its
+# --n-rollout-threads (default 1, which configs/algorithms/native.yaml does not override).
 # CityLearn env.step is single-threaded and heavy; >4 SubprocVecEnv workers per job
-# rarely raise FPS and oversubscribe Colab when 3 HAPPO jobs run in phase 1.
+# rarely raise FPS and oversubscribe Colab when 3 HAPPO jobs run in parallel.
 HAPPO_COLAB_ROLLOUT_THREADS_MAX = 4
 
 
 def recommend_happo_rollout_threads(*, usable_vcpus: int = 12) -> int:
-    """Rollout threads per HAPPO job for 3-way parallel phase-1 (HAPPO+MASAC)."""
+    """Rollout-thread cap per HAPPO job, sized for the retired launcher's 3-way parallel first phase (HAPPO+MASAC)."""
     vcpus = max(1, int(usable_vcpus))
     best = 1
     for torch_t in (2, 1):
@@ -7791,8 +7796,9 @@ class CityLearnV3BackendAdapter:
         self.num_agents = self.n_agents
         self.action_bins = int(action_bins)
         self.discrete_action_mode = str(discrete_action_mode or "axis").strip().lower()
-        # SPEC-015 D-M3-7/D-M3-10: one grid of levels per equipment for the 4 MADRL. ``grid`` discrete mode for
-        # MASAC and MAAC (one level per equipment), ``action_grid`` rounding for HAPPO and MATD3.
+        # SPEC-015 D-M3-7/D-M3-10: one grid of levels per equipment for every MADRL backend (factura_v21: HAPPO,
+        # MATD3, MAAC; MASAC kept for earlier campaigns, D-M3-26). ``grid`` discrete mode for MAAC and MASAC (one
+        # level per equipment), ``action_grid`` rounding for HAPPO and MATD3.
         self.action_grid_round = bool(action_grid)
         if action_grid:
             from citylearn.v3.action_grid import LEVELS as _GRID_LEVELS

@@ -52,10 +52,14 @@ def _max_box(spaces_by_agent: Mapping[str, spaces.Box], *, low_default: float, h
 class CityLearnV3MARLlibEnv(MultiAgentEnv):
     """RLlib MultiAgentEnv adapter for the CityLearn v3 Dec-POMDP.
 
-    MARLlib examples expect a single observation and action space. CityLearn's
-    17-building EV dataset is heterogeneous, so this adapter pads observations
-    and actions to the maximum local dimension and slices actions back before
-    stepping CityLearn.
+    MARLlib examples expect a single observation and action space. The Iquitos
+    EV datasets (17 buildings up to trial13, 14 in iquitos_v6_trial14) are
+    heterogeneous, so this adapter pads observations and actions to the maximum
+    local dimension and slices actions back before stepping CityLearn.
+
+    Without ``config`` or ``schema_path`` in ``env_config`` the adapter falls
+    back to the library's inherited default schema (the earlier 17-building
+    dataset); the thesis passes ``schema_path`` explicitly.
     """
 
     def __init__(self, env_config: Optional[Mapping[str, object]] = None):
@@ -166,7 +170,7 @@ class CityLearnV3MARLlibEnv(MultiAgentEnv):
             "episode_limit": int(self.config.episode_time_steps),
             "policy_mapping_info": {
                 "citylearn_v3": {
-                    "description": "17-building CityLearn v2 + EV Dec-POMDP",
+                    "description": f"{len(self.agents)}-building CityLearn v2 + EV Dec-POMDP",
                     "team_prefix": tuple(self.agents),
                     "all_agents_one_policy": False,
                     "one_agent_one_policy": True,

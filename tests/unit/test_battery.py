@@ -195,8 +195,13 @@ class TestBattery(unittest.TestCase):
         self.battery.charge(10.0)
         
         # Manually calculate expected degradation
+        # Fork contract (thesis contribution A1, CityLearn commit 54b1938e; docs/thesis/aportes.md
+        # "APORTE 1"): degrade() = linear base x f_crate x f_temp, with
+        # f_crate = (|E| / degraded_capacity) ** _CRATE_EXPONENT and f_temp = 1 at the default 25 C.
         energy_balance = self.battery.energy_balance[self.battery.time_step]
-        expected_degradation = self.battery.capacity_loss_coefficient * self.battery.capacity * abs(energy_balance) / (2 * self.battery.degraded_capacity)
+        base = self.battery.capacity_loss_coefficient * self.battery.capacity * abs(energy_balance) / (2 * self.battery.degraded_capacity)
+        f_crate = (abs(energy_balance) / self.battery.degraded_capacity) ** self.battery._CRATE_EXPONENT
+        expected_degradation = base * f_crate
         
         # Call the degrade method directly and compare
         actual_degradation = self.battery.degrade()

@@ -1,9 +1,12 @@
-"""Common action grid of the 4 MADRL in the CityLearn v3 layer (SPEC-015 D-M3-7, D-M3-9 and D-M3-10; one head per equipment, P-M3-2).
+"""Common action grid of the MADRL backends in the CityLearn v3 layer (SPEC-015 D-M3-7, D-M3-9 and D-M3-10; one head per equipment, P-M3-2).
+
+The current campaign (factura_v21) trains HAPPO, MATD3 and MAAC; MASAC is retired from it (SPEC-015 D-M3-26) and
+keeps this grid to reproduce earlier campaigns.
 
 Every equipment action (BESS, each charger socket, the air conditioning) takes one of ``LEVELS`` evenly spaced
 values over its own range: -1, -0.5, 0, 0.5 and 1 for a [-1, 1] action, 0 to 1 in quarters for the air conditioning.
-HAPPO and MATD3 keep their continuous output and ``round`` sends the nearest level to the environment; MASAC and
-MAAC choose one level per equipment (a multi-discrete head, one branch per equipment, ``decode``). Agents with fewer
+HAPPO and MATD3 keep their continuous output and ``round`` sends the nearest level to the environment; MAAC (and
+MASAC in earlier campaigns) choose one level per equipment (a multi-discrete head, one branch per equipment, ``decode``). Agents with fewer
 equipments than the largest one get padded branches whose only available level is ``PAD_LEVEL`` (``avail_mask``),
 so backends that need one action size for all agents can share it.
 """

@@ -57,13 +57,20 @@ def test_include_all_observations_remain_on_current_transition_time():
 
 
 def test_step_after_terminal_raises_runtime_error():
+    # Fork contract (CityLearn commit 70ee386f, "fix(v3): an episode ends after its last hour"):
+    # `terminated` is `time_step >= time_steps`, so a 2-step episode terminates on its 2nd step,
+    # not on its 1st as with the former upstream `time_steps - 1` rule.
     env = CityLearnEnv(str(SCHEMA), central_agent=True, episode_time_steps=2, random_seed=0)
 
     try:
         env.reset()
         _, _, terminated, truncated, _ = env.step(_zero_actions(env))
+        assert not terminated
+        assert not truncated
+        _, _, terminated, truncated, _ = env.step(_zero_actions(env))
         assert terminated
         assert not truncated
+        assert env.time_step == env.time_steps
 
         with pytest.raises(RuntimeError, match="reset"):
             env.step(_zero_actions(env))

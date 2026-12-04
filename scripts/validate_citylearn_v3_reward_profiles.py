@@ -1,4 +1,8 @@
-"""Validate CityLearn v3 MADRL reward profiles by algorithm and axis."""
+"""Validate CityLearn v3 MADRL reward profiles by algorithm and axis.
+
+The library keeps the four v3 backends (HAPPO, MASAC, MATD3, MAAC), so this validator covers all four. The
+thesis campaign factura_v21 trains only HAPPO, MATD3 and MAAC (SPEC-015 D-M3-26); the MASAC backend stays
+to reproduce earlier campaigns."""
 # This white-box validator intentionally verifies the reward's internal EV
 # component terms in addition to its public aggregate.
 # pylint: disable=protected-access

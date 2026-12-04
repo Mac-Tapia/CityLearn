@@ -1605,7 +1605,10 @@ class Building(Environment):
         # Optionally clamp to flexibility range if needed
         energy = min(energy, self.downward_electrical_flexibility)
 
-
+        # Aporte A1: the Arrhenius factor of Battery.degrade() uses the outdoor dry-bulb temperature of the step
+        # as the cell temperature (declared assumption: BESS without a thermal model, exposed to ambient).
+        self.electrical_storage.cell_temperature_celsius = float(
+            self.weather.outdoor_dry_bulb_temperature[self.time_step])
         self.electrical_storage.charge(self._convert_energy_for_storage(self.electrical_storage, energy))
 
     @staticmethod

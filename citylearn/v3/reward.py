@@ -1,5 +1,6 @@
 # Decisions implemented here (governance/decision_traceability.yaml):
 #   D-V6-50: cost axis in thirds with the bill demand charge
+#   D-M3-25: terms and axes normalized by their magnitude in the uncontrolled run (set_baseline_series)
 """CityLearn v3 MADRL thesis reward (moved from citylearn.reward_function, 2026-11-01).
 
 Canonical dotted path: ``citylearn.v3.reward.CityLearnV3MADRLRewardFunction``.
@@ -7,13 +8,27 @@ Canonical dotted path: ``citylearn.v3.reward.CityLearnV3MADRLRewardFunction``.
 older dotted paths and checkpoints keep resolving. Base CityLearn rewards
 (MARL, SolarPenaltyReward, ...) stay in ``citylearn.reward_function``.
 
-Profile fresh_kpi_aligned_v6_net_billing (owner decision 2026-11-01): PV surplus
-is stored in the BESS or exported to the public grid, never wasted, and the
-export enters the three axes consistently with configs/evaluation/kpis.yaml:
-cost and CO2 on building net consumption (export credited at the purchase price
-and displacing thermal generation), flexibility on the bidirectional district
-net power (|P| peak, |dP| ramp). The store-or-export decision is left to the
-weighted E1/E2/E3 compromise under the team_mean common payoff.
+Current profile: thesis_indicators_v8 (SPEC-015 D-M3-25, 2026-12-03), shared by
+the 3 MADRL of factura_v21 (HAPPO, MATD3, MAAC; MASAC is retired from the
+campaign, D-M3-26, and keeps its profile to reproduce earlier campaigns). One
+dense term per thesis indicator, grouped in three axes (flexibility, CO2, cost)
+with subweights in thirds. Every term and every axis is divided by its mean
+magnitude in the uncontrolled run of the loaded split (``set_baseline_series``):
+the cost axis reference includes the peak-demand billing replayed with the
+``BillTracker`` rule, and the import-weighted carbon term has its own reference.
+Without control each weighted axis therefore has mean magnitude equal to its
+E1/E2/E3 weight; SPEC-015 D-M3-25 records this on iquitos_v6_trial14 train_2023
+(8760 steps) for E1, E2 and E3, with the daily_peak term saturating (its sat_daily_peak flag in calculate) in 11 % of
+the steps. The team_mean payoff keeps one identical-interest game.
+
+Net billing, inherited from fresh_kpi_aligned_v6_net_billing (owner decision
+2026-11-01): PV surplus is stored in the BESS or exported to the public grid,
+never wasted, and the export enters the three axes consistently with
+configs/evaluation/kpis.yaml: cost and CO2 on building net consumption (export
+credited at the purchase price and displacing thermal generation), flexibility
+on the bidirectional district net power (|P| peak, |dP| ramp). The
+store-or-export decision is left to the weighted E1/E2/E3 compromise under the
+team_mean common payoff.
 """
 from typing import Any, List, Mapping, Sequence, Tuple, Union
 
@@ -148,7 +163,10 @@ def scenario_catalog_axis_weights(scenario: str, catalog_path=None):
 #   cap2 §2.2.8), grouped in its axis with declared subweights that sum 1; terms whose
 #   formula or parameter is not defined in the thesis are declared pending_owner with
 #   weight 0 (never invented). See CITYLEARN_V3_REWARD_TERMS.
-CITYLEARN_V3_REWARD_PROFILE_VERSION = "thesis_indicators_v7"
+# v8 — thesis_indicators_v8 (owner 2026-12-03, SPEC-015 D-M3-25): the v7 terms, each term and each axis
+#   divided by its mean magnitude in the uncontrolled run of the loaded split (set_baseline_series), so without
+#   control every weighted axis contributes exactly its E1/E2/E3 weight. Current profile of factura_v21.
+CITYLEARN_V3_REWARD_PROFILE_VERSION = "thesis_indicators_v8"   # D-M3-25: axes normalized by the uncontrolled run
 
 # term -> (axis, thesis indicator / CityLearn KPI, source, status). Subweights per axis
 # live in the profile (flex_subweights, carbon_subweights, cost_subweights).
@@ -173,7 +191,8 @@ _CITYLEARN_V3_BASE_PROFILE = {
     "comfort_weight": 0.25,
     "reward_scale": 1.00,
     # Within-axis shares of the flexibility term (sum 1).
-    # Subweights inside each axis (sum 1, identical for the 4 MADRL and E1/E2/E3); the
+    # Subweights inside each axis (sum 1, identical for every MADRL profile and E1/E2/E3: the 3 MADRL of
+    # factura_v21 and MASAC, kept for earlier campaigns); the
     # thesis gives no beta values, so defined terms share the axis equally and
     # pending_owner terms carry 0 until the owner fixes their formula or parameter.
     "flex_subweights": {"daily_peak": 1.0 / 3.0, "ramp": 1.0 / 3.0, "load_factor": 1.0 / 3.0, "dso_excess": 0.0},
@@ -225,7 +244,10 @@ class CityLearnV3MADRLRewardFunction(Electric_Vehicles_Reward_Function):
     a weighted three-axis vector (flexibility, CO2, cost) aligned with the
     confirmatory KPIs plus separate EV/BESS constraint penalties. Axis weights
     come from the scenario catalog (``UC3M_SCENARIO_CATALOG``) unless passed
-    explicitly; the embedded table is a legacy fallback only.
+    explicitly; the embedded table is a legacy fallback only. When the
+    Dec-POMDP wrapper supplies the uncontrolled run (``set_baseline_series``,
+    SPEC-015 D-M3-25) terms and axes are normalized by it; a bare reward
+    function without that run keeps the fixed kW references of the profile.
     """
 
     def __init__(
@@ -251,6 +273,7 @@ class CityLearnV3MADRLRewardFunction(Electric_Vehicles_Reward_Function):
         self._last_component_breakdown = {}
         self._last_bess_socs: dict = {}
         self._building_scales: List[float] = []
+        self._baseline_refs = None
         self._reset_day()
 
     def set_building_load_series(self, loads: Sequence[Any]) -> List[float]:
@@ -269,6 +292,121 @@ class CityLearnV3MADRLRewardFunction(Electric_Vehicles_Reward_Function):
             scales.append(max(1.0, level / reference))
         self._building_scales = scales
         return list(scales)
+
+    def set_baseline_series(self, net_series: Sequence[Any], price_series: Sequence[Any],
+                            carbon_series: Sequence[Any],
+                            bill_series: Sequence[Any] = None) -> Mapping[str, Any]:
+        """Term and axis references from the uncontrolled run of the loaded split (SPEC-015 D-M3-25).
+
+        With fixed kW references the flexibility axis was ~94 % of the v20 reward and cost ~0.5 %, so the E1/E2/E3
+        matrix did not reach the agents. Each term is divided by its mean magnitude without control (the squared ramp
+        by the RMS ramp) and each axis by its mean magnitude without control, so in the uncontrolled run every axis
+        has mean magnitude 1 and contributes exactly its matrix weight (E1 0.60 flex > 0.25 cost > 0.15 CO2). The
+        references are constants of the data, fixed before training and common to every agent: the team_mean payoff
+        stays one identical-interest game, only the scale of its axes changes.
+
+        ``bill_series`` (one ``{'peak_block', 'month'}`` per building, or None without a bill tariff) replays the
+        demand charge of the uncontrolled run with the rule of ``citylearn.v3.bill.BillTracker`` (the month peak in
+        the block so far, reset each month), so the cost axis reference includes ``cost_peak_billing``.
+        ``carbon_ci_import`` has its own per-building reference (``carbon_import_term``, the mean of import x carbon
+        intensity), separate from the ``carbon_net`` one (``carbon_term``). The delta terms are 0 without control.
+
+        SPEC-015 D-M3-25 records the result on iquitos_v6_trial14 train_2023 (8760 steps, with the demand billing):
+        without control the mean magnitude of each weighted axis equals its weight in E1, E2 and E3, and the
+        daily_peak term saturates in 11 % of the building-steps (the sat_daily_peak flag of calculate).
+        """
+        eps = ZERO_DIVISION_PLACEHOLDER
+        bound = max(float(self.profile.get("term_bound", 4.0)), eps)
+        nets = [np.nan_to_num(np.asarray(s, dtype=float).reshape(-1)) for s in net_series]
+        if not nets:
+            self._baseline_refs = None
+            return {}
+        length = min(s.size for s in nets)
+        nets = [s[:length] for s in nets]
+        district = np.sum(nets, axis=0)
+        magnitude = np.abs(district)
+        steps = self._steps_per_day()
+        peak_increment = np.zeros(length)
+        lf_increment = np.zeros(length)
+        for start in range(0, length, steps):
+            day = magnitude[start:start + steps]
+            day_max = np.maximum.accumulate(day)
+            peak_increment[start:start + day.size] = day_max - np.concatenate(([0.0], day_max[:-1]))
+            mean = np.cumsum(day) / np.arange(1, day.size + 1)
+            lf = np.where(day_max > eps, 1.0 - mean / np.maximum(day_max, eps), 0.0)
+            lf_increment[start:start + day.size] = lf - np.concatenate(([0.0], lf[:-1]))
+        ramp = np.abs(np.diff(district, prepend=district[0]))
+        refs = {
+            "daily_peak": max(float(np.mean(peak_increment)), eps),
+            "ramp": max(float(np.sqrt(np.mean(ramp ** 2))), eps),
+            "load_factor": max(float(np.mean(np.abs(lf_increment))), eps),
+        }
+        flex_w = dict(self.profile.get("flex_subweights") or {})
+        flex0 = -(float(flex_w.get("daily_peak", 0.0)) * np.clip(peak_increment / refs["daily_peak"], -bound, bound)
+                  + float(flex_w.get("ramp", 0.0)) * np.clip((ramp / refs["ramp"]) ** 2, -bound, bound)
+                  + float(flex_w.get("load_factor", 0.0)) * np.clip(lf_increment / refs["load_factor"], -bound, bound))
+        carbon_w = dict(self.profile.get("carbon_subweights") or {})
+        cost_w = dict(self.profile.get("cost_subweights") or {})
+        peak_reference = max(float(self.profile.get("peak_reference_kw", 25.0)), eps)
+        bills = list(bill_series) if bill_series is not None else [None] * len(nets)
+        if len(bills) != len(nets) or len(price_series) != len(nets) or len(carbon_series) != len(nets):
+            raise ValueError("set_baseline_series needs one net, price, carbon and bill series per building")
+        carbon_refs, import_refs, cost_refs, carbon_axis, cost_axis = [], [], [], [], []
+        for i, (net, price, carbon, bill) in enumerate(zip(nets, price_series, carbon_series, bills)):
+            price = np.nan_to_num(np.asarray(price, dtype=float).reshape(-1)[:length])
+            carbon = np.nan_to_num(np.asarray(carbon, dtype=float).reshape(-1)[:length])
+            imported = np.maximum(net, 0.0)
+            c_ref = max(float(np.mean(np.abs(net * carbon))), eps)
+            i_ref = max(float(np.mean(imported * carbon)), eps)
+            p_ref = max(float(np.mean(np.abs(net * price))), eps)
+            # The delta terms are 0 without control; every other term is relative to its own mean magnitude.
+            carbon0 = -(float(carbon_w.get("carbon_net", 0.0)) * np.clip(net * carbon / c_ref, -bound, bound)
+                        + float(carbon_w.get("carbon_ci_import", 0.0)) * np.clip(imported * carbon / i_ref, -bound, bound))
+            # The demand charge of the uncontrolled run (BillTracker rule): in a block hour the increment over the
+            # month peak so far, normalized as in calculate (kW / peak_reference x building scale).
+            peak0 = np.zeros(length)
+            step_w = cost_w if bill is not None else self._without_term(cost_w, "cost_peak_billing")
+            if bill is not None:
+                block = np.asarray(bill["peak_block"], dtype=float).reshape(-1)[:length]
+                month = np.asarray(bill["month"]).reshape(-1)[:length]
+                if block.size < length or month.size < length:
+                    raise ValueError(f"building {i}: bill series shorter than the episode ({block.size} < {length})")
+                month_peak, current = 0.0, None
+                scale = max(peak_reference * self._building_scale(i), eps)
+                for t in range(length):
+                    if month[t] != current:
+                        month_peak, current = 0.0, month[t]
+                    if block[t] > 0.5:
+                        peak0[t] = max(0.0, net[t] - month_peak) / scale
+                        month_peak = max(month_peak, float(net[t]))
+            cost0 = -(float(step_w.get("cost_net", 0.0)) * np.clip(net * price / p_ref, -bound, bound)
+                      + float(step_w.get("cost_peak_billing", 0.0)) * np.clip(peak0, -bound, bound))
+            carbon_refs.append(c_ref)
+            import_refs.append(i_ref)
+            cost_refs.append(p_ref)
+            carbon_axis.append(max(float(np.mean(np.abs(carbon0))), eps))
+            cost_axis.append(max(float(np.mean(np.abs(cost0))), eps))
+        self._baseline_refs = {
+            "method": "uncontrolled_mean_magnitude",
+            "steps": int(length),
+            "flex_terms": refs,
+            "flex_axis": max(float(np.mean(np.abs(flex0))), eps),
+            "carbon_term": carbon_refs,
+            "carbon_import_term": import_refs,
+            "cost_term": cost_refs,
+            "carbon_axis": carbon_axis,
+            "cost_axis": cost_axis,
+        }
+        return dict(self._baseline_refs)
+
+    def _baseline_ref(self, key: str, index: int = None) -> float:
+        refs = getattr(self, "_baseline_refs", None)
+        if not refs:
+            return None
+        value = refs[key]
+        if index is None:
+            return float(value)
+        return float(value[index]) if index < len(value) else None
 
     def attach_buildings(self, buildings: Sequence[Any]) -> None:
         """The buildings whose per-step uncontrolled reference the delta terms use (SPEC-015 D-M3-23)."""
@@ -357,6 +495,7 @@ class CityLearnV3MADRLRewardFunction(Electric_Vehicles_Reward_Function):
             "axis_priority_order": list(CITYLEARN_V3_AXIS_PRIORITY_ORDER.get(self.scenario, ())),
             "profile": dict(self.profile),
             "building_reference_scales": list(self._building_scales),
+            "axis_references": dict(self._baseline_refs or {}),
             "aggregation": "local_terms; team payoff applied by CityLearnDecPOMDPEnv.reward_aggregation",
             "base_reward": "CityLearnV3MADRLRewardFunction",
             "not_using_marl_base_weights": True,
@@ -560,10 +699,14 @@ class CityLearnV3MADRLRewardFunction(Electric_Vehicles_Reward_Function):
         self._day_max, self._day_lf = day_max, day_lf
         dso_limit = profile.get("dso_limit_kw")
         dso_excess = 0.0 if dso_limit is None else max(0.0, district_power - float(dso_limit))
+        # SPEC-015 D-M3-25: with the uncontrolled references each term is relative to its own mean magnitude without
+        # control; without them (a bare reward function) the fixed kW references remain.
+        flex_refs = (self._baseline_refs or {}).get("flex_terms") or {}
+        peak_scale, ramp_scale, lf_scale = (flex_refs.get(k) for k in ("daily_peak", "ramp", "load_factor"))
         flex_terms = {
-            "daily_peak": (peak_increment, peak_increment / (n_buildings * peak_reference)),
-            "ramp": (district_ramp, (district_ramp / (n_buildings * ramp_reference)) ** 2),
-            "load_factor": (lf_increment, lf_increment),
+            "daily_peak": (peak_increment, peak_increment / (peak_scale or n_buildings * peak_reference)),
+            "ramp": (district_ramp, (district_ramp / (ramp_scale or n_buildings * ramp_reference)) ** 2),
+            "load_factor": (lf_increment, lf_increment / (lf_scale or 1.0)),
             "dso_excess": (dso_excess, (dso_excess / (n_buildings * peak_reference)) ** 2),
         }
         shared = {}
@@ -573,6 +716,8 @@ class CityLearnV3MADRLRewardFunction(Electric_Vehicles_Reward_Function):
             shared.update({f"raw_{name}": float(raw), f"norm_{name}": float(norm),
                            f"bounded_{name}": bounded, f"sat_{name}": saturated})
             flex_component -= float(flex_w.get(name, 0.0)) * bounded
+        flex_axis_scale = self._baseline_ref("flex_axis") or 1.0
+        flex_component /= flex_axis_scale
 
         rewards = []
         components = []
@@ -586,8 +731,9 @@ class CityLearnV3MADRLRewardFunction(Electric_Vehicles_Reward_Function):
             # cooling, so the agent's air conditioning, BESS and EV all count in the delta terms as in the KPIs.
             baseline_net = self._baseline_net(i, observation, net_value)
             building_scale = self._building_scale(i)
-            carbon_scale = import_reference * building_scale * self.carbon_reference
-            cost_scale = import_reference * building_scale * self.price_reference
+            carbon_scale = self._baseline_ref("carbon_term", i) or import_reference * building_scale * self.carbon_reference
+            cost_scale = self._baseline_ref("cost_term", i) or import_reference * building_scale * self.price_reference
+            import_scale = self._baseline_ref("carbon_import_term", i) or carbon_scale
             # SPEC-016 D-V6-8: demand charge of the step, from the bill state of the v3 layer (citylearn.v3.bill).
             demand_rate = observation.get("bill_demand_usd_kw_month")
             bill_applicable = demand_rate is not None
@@ -602,7 +748,7 @@ class CityLearnV3MADRLRewardFunction(Electric_Vehicles_Reward_Function):
                 "carbon_net": (net_value * carbon, net_value * carbon / carbon_scale, carbon_w),
                 "carbon_delta": ((net_value - baseline_net) * carbon,
                                  (net_value - baseline_net) * carbon / carbon_scale, carbon_w),
-                "carbon_ci_import": (import_kwh * carbon, import_kwh * carbon / carbon_scale, carbon_w),
+                "carbon_ci_import": (import_kwh * carbon, import_kwh * carbon / import_scale, carbon_w),
                 "cost_net": (net_value * price, net_value * price / cost_scale, step_cost_w),
                 "cost_delta": ((net_value - baseline_net) * price,
                                (net_value - baseline_net) * price / cost_scale, step_cost_w),
@@ -622,6 +768,11 @@ class CityLearnV3MADRLRewardFunction(Electric_Vehicles_Reward_Function):
                     carbon_component -= float(weights.get(name, 0.0)) * bounded
                 else:
                     cost_component -= float(weights.get(name, 0.0)) * bounded
+
+            carbon_component /= self._baseline_ref("carbon_axis", i) or 1.0
+            # The cost axis reference is the mean magnitude of the whole uncontrolled cost axis (cost_net and the
+            # replayed demand charge), so it carries the step's subweights already.
+            cost_component /= self._baseline_ref("cost_axis", i) or 1.0
 
             ev_terms = self._ev_terms(observation)
             ev_component = ev_weight * ev_terms["ev_raw"]

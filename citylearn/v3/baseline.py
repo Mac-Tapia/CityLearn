@@ -1,3 +1,5 @@
+# Decisions implemented here (governance/decision_traceability.yaml):
+#   D-M3-25: uncontrolled_net_series, the whole-split baseline of the reward axis references
 """The uncontrolled reference of one step, the same for the v3 reward and the KPIs (SPEC-015 D-M3-23).
 
 CityLearn's evaluate_v2 compares a DynamicsBuilding against WITHOUT_STORAGE_AND_PARTIAL_LOAD_BUT_WITH_PV: the net
@@ -46,3 +48,37 @@ def uncontrolled_net_kwh(building, t: int) -> float:
         baseline += _input_power(heater if isinstance(heater, HeatPump) else building.dhw_device, heating,
                                  temperature, True)
     return baseline
+
+
+def uncontrolled_net_series(building) -> np.ndarray:
+    """The loaded split's series of :func:`uncontrolled_net_kwh`, read from the input data before any step.
+
+    SPEC-015 D-M3-25: the v3 reward normalizes each axis by its magnitude in this uncontrolled run, so the series
+    must be known when the environment is built. Without storage, charger or partial-load flexibility the baseline is
+    the base load plus the device input power that meets the uncontrolled cooling, heating and hot-water demands,
+    minus the PV generation (net billing, CityLearn sign convention).
+    """
+    from citylearn.building import DynamicsBuilding
+    from citylearn.energy_model import HeatPump
+    sim = building.energy_simulation
+    temperature = np.asarray(building.weather.outdoor_dry_bulb_temperature, dtype=float)
+
+    def power(device, demand, heating: bool) -> np.ndarray:
+        demand = np.asarray(demand, dtype=float)
+        if device is None or not np.any(demand):
+            return np.zeros_like(demand)
+        if isinstance(device, HeatPump):
+            value = device.get_input_power(demand, temperature[:demand.size], heating)
+        else:
+            value = device.get_input_power(demand)
+        return np.asarray(value, dtype=float).reshape(-1)
+
+    dynamic = isinstance(building, DynamicsBuilding)
+    cooling = sim.cooling_demand_without_control if dynamic else sim.cooling_demand
+    heating = sim.heating_demand_without_control if dynamic else sim.heating_demand
+    solar = np.asarray(building.pv.get_generation(sim.solar_generation), dtype=float).reshape(-1)
+    return (np.asarray(sim.non_shiftable_load, dtype=float)
+            + power(building.cooling_device, cooling, False)
+            + power(building.heating_device, heating, True)
+            + power(building.dhw_device, sim.dhw_demand, True)
+            - solar)

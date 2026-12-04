@@ -14,23 +14,46 @@ from citylearn.internal.runtime import CityLearnRuntimeService
 SCHEMA = Path(__file__).resolve().parents[1] / "data/datasets/citylearn_challenge_2022_phase_all_plus_evs/schema.json"
 
 
-def test_agent_learn_handles_single_timestep_episode_without_calling_step(monkeypatch):
+# Fork contract (CityLearn commit 70ee386f, "fix(v3): an episode ends after its last hour"):
+# `terminated` is `time_step >= time_steps`, so an N-step episode has N decisions. A one-step
+# episode is therefore not terminal after reset and must take exactly one transition; the former
+# upstream expectation (terminal right after reset, zero steps) belonged to `time_steps - 1`.
+def test_agent_learn_single_timestep_episode_calls_step_exactly_once(monkeypatch):
     env = CityLearnEnv(str(SCHEMA), central_agent=True, episode_time_steps=1, render_mode="none", random_seed=7)
     agent = Agent(env)
+    real_step = env.step
+    calls = []
 
-    step_called = False
+    def _counting_step(actions):
+        assert not env.terminated, "env.step() must not be called once the episode is terminal."
+        calls.append(env.time_step)
+        return real_step(actions)
 
-    def _unexpected_step(_actions):
-        nonlocal step_called
-        step_called = True
-        raise AssertionError("env.step() should not be called when episode is terminal after reset.")
-
-    monkeypatch.setattr(env, "step", _unexpected_step)
+    monkeypatch.setattr(env, "step", _counting_step)
 
     try:
         agent.learn(episodes=1, deterministic=True, logging_level=40)
-        assert not step_called
+        assert calls == [0]
+        assert env.terminated
     finally:
+        env.close()
+
+
+def test_agent_learn_does_not_call_step_when_terminal_after_reset(monkeypatch):
+    # Keeps the coverage of Agent.learn's post-reset guard independently of the episode length.
+    env = CityLearnEnv(str(SCHEMA), central_agent=True, episode_time_steps=1, render_mode="none", random_seed=7)
+    agent = Agent(env)
+
+    def _unexpected_step(_actions):
+        raise AssertionError("env.step() should not be called when episode is terminal after reset.")
+
+    monkeypatch.setattr(env, "step", _unexpected_step)
+    monkeypatch.setattr(CityLearnEnv, "terminated", property(lambda self: True))
+
+    try:
+        agent.learn(episodes=1, deterministic=True, logging_level=40)
+    finally:
+        monkeypatch.undo()
         env.close()
 
 

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import math
 import os
 import random
 import sys
@@ -106,6 +107,18 @@ def parse_args():
                         help="Author default, external/MARL/src/common/arguments.py actor_lr.")
     parser.add_argument("--critic-lr", default=5.0e-4, type=float)
     parser.add_argument("--alpha-lr", default=3.0e-4, type=float)
+    # SPEC-015 D-M3-24 (owner 2026-12-03): the author's exploration schedules are per SMAC episode (60-150 steps).
+    parser.add_argument("--epsilon-anneal-steps", default=0, type=int,
+                        help="Anneal epsilon from the author's 0.5 to min_epsilon over these environment steps "
+                             "(the author's commented 'step' scale, external/MARL/src/common/arguments.py); "
+                             "0 keeps the author's 0.00064 per episode.")
+    parser.add_argument("--target-entropy", default="author", choices=("author", "discrete_annealed"),
+                        help="author: -n_actions (continuous-SAC rule, unreachable with discrete actions); "
+                             "discrete_annealed: per branch 0.98 log(levels) (Christodoulou 2019) annealed with "
+                             "epsilon to the entropy of the author's min_epsilon-greedy policy.")
+    parser.add_argument("--initial-alpha", default=None, type=float,
+                        help="Initial entropy temperature; default exp(0) = 1 of the author's log_alpha. The author "
+                             "declares alpha 0.2 (arguments.py) but its log_alpha starts at 0.")
     parser.add_argument("--grad-norm-clip", default=10.0, type=float,
                         help="Author default, external/MARL/src/common/arguments.py grad_norm_clip.")
     parser.add_argument("--rnn-hidden-dim", default=256, type=int)
@@ -492,6 +505,12 @@ def main() -> int:
     backend_args.buffer_size = capacity["buffer_size"]
     backend_args.gamma = float(args.gamma)
     backend_args.use_rnn = bool(args.use_recurrent_policy)
+    # SPEC-015 D-M3-24: exploration measured in environment steps, not in the author's SMAC episodes.
+    if int(args.epsilon_anneal_steps) > 0:
+        backend_args.epsilon_anneal_scale = "step"
+        backend_args.anneal_epsilon = ((float(backend_args.epsilon) - float(backend_args.min_epsilon))
+                                       / float(args.epsilon_anneal_steps))
+    backend_args.target_entropy_mode = args.target_entropy
     # SPEC-015 D-M3-15: the replay is stored compact (install_compact_replay), so the guard sizes that storage.
     branches = getattr(backend_args, "action_branches", None)
     estimated_replay_buffer_gib = estimate_compact_replay_buffer_gib(
@@ -582,6 +601,11 @@ def main() -> int:
         "actor_lr": backend_args.actor_lr,
         "critic_lr": backend_args.critic_lr,
         "alpha_lr": args.alpha_lr,
+        "epsilon_anneal_steps": int(args.epsilon_anneal_steps),
+        "epsilon_anneal_scale": backend_args.epsilon_anneal_scale,
+        "anneal_epsilon": float(backend_args.anneal_epsilon),
+        "target_entropy": args.target_entropy,
+        "initial_alpha": args.initial_alpha,
         "grad_norm_clip": backend_args.grad_norm_clip,
         "buffer_size": backend_args.buffer_size,
         "gamma": backend_args.gamma,
@@ -618,6 +642,8 @@ def main() -> int:
         "hyper_hidden_dim": int(backend_args.hyper_hidden_dim), "gamma": float(backend_args.gamma),
         "actor_lr": float(backend_args.actor_lr), "critic_lr": float(backend_args.critic_lr),
         "alpha_lr": float(args.alpha_lr), "grad_norm_clip": float(backend_args.grad_norm_clip),
+        "epsilon_anneal_steps": int(args.epsilon_anneal_steps), "target_entropy": args.target_entropy,
+        "initial_alpha": args.initial_alpha,
         "use_rnn": bool(backend_args.use_rnn), "normalize_observations": bool(args.normalize_observations),
         "cuda": bool(backend_args.cuda),
     }
@@ -676,6 +702,11 @@ def main() -> int:
         if learner is not None and getattr(learner, "alpha_optimizer", None) is not None:
             for group in learner.alpha_optimizer.param_groups:
                 group["lr"] = float(args.alpha_lr)
+        # SPEC-015 D-M3-24: start the temperature at the declared alpha; an exact resume restores log_alpha after.
+        if learner is not None and args.initial_alpha is not None:
+            with torch.no_grad():
+                learner.log_alpha.fill_(math.log(float(args.initial_alpha)))
+            learner.alpha = learner.log_alpha.exp()
         if learner is not None:
             wrap_save_with_training_state(
                 learner,

@@ -180,12 +180,14 @@ def test_battery_degradation_uses_step_energy_without_extra_ratio_scaling():
     battery.reset()
     battery.charge(10.0)
 
-    expected = (
-        battery.capacity_loss_coefficient
-        * battery.capacity
-        * abs(battery.energy_balance[0])
-        / (2.0 * max(battery.degraded_capacity, 1e-10))
-    )
+    # Fork contract (thesis contribution A1, CityLearn commit 54b1938e; docs/thesis/aportes.md
+    # "APORTE 1"): the linear base is multiplied by f_crate = (|E| / degraded_capacity) ** z and by
+    # f_temp = 1 at the default 25 C. The step energy is still used without extra ratio scaling.
+    energy = abs(battery.energy_balance[0])
+    degraded = max(battery.degraded_capacity, 1e-10)
+    base = battery.capacity_loss_coefficient * battery.capacity * energy / (2.0 * degraded)
+    f_crate = (energy / degraded) ** battery._CRATE_EXPONENT
+    expected = base * f_crate
     assert battery.degrade() == pytest.approx(expected)
 
 

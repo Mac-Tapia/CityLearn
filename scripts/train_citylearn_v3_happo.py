@@ -144,7 +144,11 @@ def main() -> int:
         num_mini_batch = int(args.num_mini_batch)
     else:
         num_mini_batch = max(1, _math.ceil(rollout_threads / gpu_rollout_ref))
-    num_mini_batch = min(num_mini_batch, rollout_threads)
+    if bool(getattr(args, "use_recurrent_policy", False)):
+        # A recurrent minibatch is a set of whole rollout chunks; an MLP minibatch is a set of samples.
+        num_mini_batch = min(num_mini_batch, rollout_threads)
+    # SPEC-015 D-M3-24 (owner 2026-12-03): with one 8760-step rollout and 1 minibatch HAPPO took 5 gradient steps
+    # per simulated year; an explicit --num-mini-batch splits the rollout's samples (PPO, Schulman et al. 2017).
     configured_num_env_steps = max(
         args.num_env_steps,
         args.episode_time_steps,

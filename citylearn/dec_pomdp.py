@@ -1,5 +1,6 @@
 # Decisions implemented here (governance/decision_traceability.yaml):
 #   D-V6-12: one agent per building
+#   D-M3-25: the reward axis references from the uncontrolled run of the loaded split
 """PettingZoo Dec-POMDP wrapper for CityLearn MADRL experiments.
 
 The thesis experiments use CityLearn as a decentralized partially observable
@@ -28,6 +29,7 @@ from citylearn.madrl_kpis import (
 )
 
 
+# Library default inherited from the retired 17-building dataset; the thesis campaign never uses it (D-V6-62).
 DEFAULT_17_BUILDING_EV_SCHEMA = (
     Path(__file__).resolve().parents[1]
     / "data"
@@ -119,6 +121,26 @@ class CityLearnDecPOMDPEnv(ParallelEnv):
                 + np.asarray(b.energy_simulation.cooling_demand_without_control, dtype=float)
                 + np.asarray(b.energy_simulation.heating_demand_without_control, dtype=float)
                 for b in getattr(core, "buildings", [])])
+        if hasattr(reward_function, "set_baseline_series"):
+            # SPEC-015 D-M3-25: every term and axis relative to its magnitude in the uncontrolled run of this split.
+            from citylearn.v3.baseline import uncontrolled_net_series
+            buildings = getattr(core, "buildings", [])
+            # The demand charge of the uncontrolled run is replayed with the bill tariff rows of this episode
+            # (citylearn.v3.bill): its block and month, so the cost axis reference includes cost_peak_billing.
+            bill_series = None
+            if self._bill is not None:
+                tracker = getattr(core, "episode_tracker", None)
+                start = int(getattr(tracker, "episode_start_time_step", 0) or 0)
+                bill_series = []
+                for table, b in zip(self._bill.tables, buildings):
+                    months = np.asarray(b.energy_simulation.month)
+                    bill_series.append({"peak_block": np.asarray(table["peak_block"])[start:start + months.size],
+                                        "month": months})
+            reward_function.set_baseline_series(
+                [uncontrolled_net_series(b) for b in buildings],
+                [np.asarray(b.pricing.electricity_pricing, dtype=float) for b in buildings],
+                [np.asarray(b.carbon_intensity.carbon_intensity, dtype=float) for b in buildings],
+                bill_series=bill_series)
         self.state_space = self._build_state_space()
         self._last_observations: Dict[str, np.ndarray] = {}
 
@@ -433,7 +455,11 @@ def make_citylearn_17_building_ev_dec_pomdp(
     offline: bool = True,
     **citylearn_kwargs,
 ) -> CityLearnDecPOMDPEnv:
-    """Create the project default 17-building + EV Dec-POMDP environment."""
+    """Create the Dec-POMDP environment of ``schema_path``.
+
+    Without ``schema_path`` it falls back to the library default inherited from the retired 17-building dataset
+    (kept for the earlier tests); the thesis campaign passes the schema of its configured site explicitly
+    (14 buildings in iquitos_v6_trial14, SPEC-016 D-V6-62)."""
 
     schema = Path(schema_path) if schema_path is not None else DEFAULT_17_BUILDING_EV_SCHEMA
     return make_citylearn_dec_pomdp(

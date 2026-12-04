@@ -17,13 +17,21 @@ SEEDS: Tuple[int, ...] = tuple(range(N_SEEDS))  # 0..11
 class CityLearnV3ExperimentConfig:
     """Configuration for a CityLearn v3 MADRL experiment.
 
-    Defaults point to this project's 17-building + EV thesis dataset, but the
-    v3 layer is intentionally generic for any CityLearn v2 schema. Algorithm
-    internals must come from the official repositories recorded in
-    ``citylearn.official_madrl``.
+    The defaults are the library's inherited ones: the earlier 17-building +
+    EV Iquitos dataset bundled under ``CityLearn/data/datasets/`` and the four
+    earlier backends. They are kept unchanged because older code and tests
+    depend on them; they are not the current thesis setup. The current
+    campaign (factura_v21, parent ``configs/experiments/iquitos.yaml``) passes
+    ``schema_path`` explicitly (``data/campaigns/iquitos_v6_trial14``, 14
+    buildings, SPEC-016 D-V6-62) and trains HAPPO, MATD3 and MAAC (MASAC
+    retired from the campaign, SPEC-015 D-M3-26). The v3 layer is generic for
+    any CityLearn v2 schema. Algorithm internals must come from the official
+    repositories recorded in ``citylearn.official_madrl``.
     """
 
+    # Inherited library default (earlier 17-building dataset); the thesis passes schema_path explicitly.
     schema_path: Path = DEFAULT_17_BUILDING_EV_SCHEMA
+    # Inherited default of 4 backends; factura_v21 trains HAPPO, MATD3 and MAAC (D-M3-26).
     algorithms: Tuple[str, ...] = ("HAPPO", "MASAC", "MATD3", "MAAC")
     scenarios: Tuple[str, ...] = ("E1", "E2", "E3")
     seeds: Tuple[int, ...] = SEEDS

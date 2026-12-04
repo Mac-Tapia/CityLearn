@@ -139,7 +139,11 @@ def test_terminal_series_exclude_uncommitted_tail_slot():
             if terminated or truncated:
                 break
 
-        assert env.time_step == env.time_steps - 1
+        # Fork contract (CityLearn commit 70ee386f, "fix(v3): an episode ends after its last hour"):
+        # the env stops at time_step == time_steps (was time_steps - 1 upstream). Buildings do not
+        # advance into the uncommitted tail slot, so building.time_step stays at time_steps - 1 and
+        # every committed series holds exactly time_steps values.
+        assert env.time_step == env.time_steps
 
         for building in env.buildings:
             assert building.time_step == env.time_step - 1

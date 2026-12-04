@@ -242,7 +242,10 @@ def _report():
 
 def test_citylearn_v3_backend_adapter_normalizes_observations_before_training():
     adapter = CityLearnV3BackendAdapter(
-        schema_path="CityLearn/data/datasets/baeda_3dem/schema.json",
+        # Anchored to this file (AUD-CLTEST): the former "CityLearn/data/..." path only
+        # resolved from the parent repository; from CityLearn/ it was taken as a remote
+        # dataset name and failed offline with UnknownSchemaError. The schema ships locally.
+        schema_path=str(Path(__file__).resolve().parents[1] / "data" / "datasets" / "baeda_3dem" / "schema.json"),
         scenario="E1",
         seed=0,
         episode_time_steps=4,

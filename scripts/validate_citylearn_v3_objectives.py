@@ -1,4 +1,8 @@
-"""Validate CityLearn v3 MADRL objective coverage and baseline comparisons."""
+"""Validate CityLearn v3 MADRL objective coverage and baseline comparisons.
+
+The library keeps the four v3 backends (HAPPO, MASAC, MATD3, MAAC), so this validator covers all four. The
+thesis campaign factura_v21 trains only HAPPO, MATD3 and MAAC (SPEC-015 D-M3-26); the MASAC backend stays
+to reproduce earlier campaigns."""
 
 from __future__ import annotations
 

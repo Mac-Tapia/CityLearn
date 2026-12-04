@@ -1141,7 +1141,10 @@ class Battery(StorageDevice, ElectricDevice):
             self.efficiency = self.get_current_efficiency(min(abs(action_energy), max_output_power))
 
         super().charge(energy)
-        degraded_capacity = max(self.degraded_capacity - self.degrade(), 0.0)
+        # The owner (e.g. Building.update_electrical_storage) sets the cell temperature of the step; without it
+        # the Arrhenius factor stays at the 25 °C reference (f_T = 1), e.g. for EV batteries.
+        degraded_capacity = max(self.degraded_capacity - self.degrade(
+            getattr(self, 'cell_temperature_celsius', self._ARRHENIUS_T_REF - 273.15)), 0.0)
         self._capacity_history.append(degraded_capacity)
         ratio = self.time_step_ratio if self.time_step_ratio not in (None, 0) else 1.0
         dataset_resolution_balance = self.energy_balance[self.time_step]/ratio
@@ -1248,10 +1251,15 @@ class Battery(StorageDevice, ElectricDevice):
         2. **Arrhenius temperature factor** — capacity fade rate increases
            exponentially with temperature:
            ``f_T = exp[Ea/R × (1/T_ref − 1/T)]``.
-           At 25°C (STC) f_T = 1.0; at 35°C (Iquitos peak) f_T ≈ 1.14.
+           At 25°C (STC) f_T = 1.0; at 30°C f_T ≈ 1.18 and at 35°C (Iquitos peak) f_T ≈ 1.38
+           with Ea = 24 500 J/mol.
 
-        The original linear term is preserved as the base, so ``capacity_loss_coefficient``
-        retains its existing meaning (backward-compatible when called with default args).
+        The original linear term is the base, so ``capacity_loss_coefficient`` keeps its meaning, but the
+        model is not backward-compatible in magnitude: f_crate < 1 below 1C (0.28, 0.47 and 0.68 at C-rates of
+        0.1, 0.25 and 0.5), so at the usual BESS rates it degrades 30-70 % less than the linear model before
+        the temperature factor. ``Building.update_electrical_storage`` passes the outdoor dry-bulb temperature
+        of each step as the cell temperature (no thermal model of the cell); other owners default to 25 °C.
+        In sub-hourly steps the C-rate is computed from the step energy, so it is understated.
 
         Parameters
         ----------

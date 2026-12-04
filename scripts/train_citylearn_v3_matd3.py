@@ -70,6 +70,10 @@ def parse_args():
     )
     parser.add_argument("--num-random-episodes", default=5, type=int,
                         help="Random warm-up episodes; author default 5 (offpolicy/config.py).")
+    # SPEC-015 D-M3-24 (owner 2026-12-03): the environment rounds the continuous output to 5 levels (D-M3-7); with
+    # the author's 0.1 the executed level of a [-1, 1] equipment (spacing 0.5, boundary at +-0.25) almost never moves.
+    parser.add_argument("--act-noise-std", default=0.1, type=float,
+                        help="Gaussian exploration noise on the actor output; author default 0.1 (offpolicy/config.py).")
     parser.add_argument("--torch-threads", default=1, type=int)
     parser.add_argument("--live-heartbeat-seconds", default=30, type=int)
     parser.add_argument("--cuda", action="store_true")
@@ -188,6 +192,7 @@ def main() -> int:
     all_args.use_max_grad_norm = True
     all_args.train_interval = args.train_interval
     all_args.num_random_episodes = args.num_random_episodes
+    all_args.act_noise_std = float(args.act_noise_std)   # SPEC-015 D-M3-24
     all_args.gamma = float(args.gamma)
     all_args.log_interval = max(args.episode_time_steps, 1)
     # Intra-episode checkpointing: a mid-episode crash should lose at most a fraction
@@ -205,7 +210,7 @@ def main() -> int:
         model_root = Path(str(resume_plan["model_dir"]))
         all_args.model_dir = model_root.as_posix().rstrip("/") + "/"
 
-    # Replay budget: large CLI values are total across 17 policies; v4 profile (<=16k)
+    # Replay budget: large CLI values are total across N per-agent policies (env.num_agents); v4 profile (<=16k)
     # is already per-policy capacity (see citylearn_v3_training_common docstring).
     cli_buffer = int(args.buffer_size)
     if cli_buffer > 16384:
@@ -402,6 +407,7 @@ def main() -> int:
         "max_grad_norm": all_args.max_grad_norm,
         "train_interval": args.train_interval,
         "num_random_episodes": args.num_random_episodes,
+        "act_noise_std": all_args.act_noise_std,
         "torch_threads": args.torch_threads,
         "live_progress_interval": args.live_progress_interval,
         "share_policy": all_args.share_policy,

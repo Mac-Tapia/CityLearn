@@ -401,13 +401,18 @@ class ScenarioManager:
 
 
 class ExperimentalDesign:
-    """Manages experimental design per thesis specifications
-    
+    """Earlier 4 x 3 x 12 experimental design (historical, kept for older code and tests)
+
     Design:
     - 4 algorithms: HAPPO, MASAC, MATD3, MAAC
     - 3 scenarios: E1 (flexibility), E2 (carbon), E3 (cost)
     - 12 random seeds
     - Total: 4 × 3 × 12 = 144 experiments
+
+    This is not the current thesis design. The factura_v21 campaign (parent repository
+    configs/experiments/iquitos.yaml) trains 3 MADRL (HAPPO, MATD3, MAAC; MASAC retired,
+    SPEC-015 D-M3-26) and its stages, treatments and seeds come from that configuration
+    and the parent campaign CLI, not from this class.
     """
     
     N_ALGORITHMS = 4

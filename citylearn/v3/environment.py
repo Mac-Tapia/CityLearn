@@ -66,7 +66,12 @@ def make_citylearn_v3_project_env(
     madrl_algorithm: Optional[str] = None,
     use_citylearn_v3_reward: bool = True,
 ) -> CityLearnDecPOMDPEnv:
-    """Build this project's default 17-building + EV CityLearn v3 environment."""
+    """Build the library's inherited default environment (earlier 17-building + EV Iquitos dataset).
+
+    Kept for older code and tests; it is not the current thesis input. The current campaign
+    (factura_v21, 14 buildings in the parent's ``data/campaigns/iquitos_v6_trial14``, SPEC-016
+    D-V6-62) calls :func:`make_citylearn_v3_env` with an explicit ``schema_path``.
+    """
 
     config = CityLearnV3ExperimentConfig() if config is None else config
 

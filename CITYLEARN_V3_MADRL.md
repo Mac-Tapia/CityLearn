@@ -42,7 +42,8 @@ changing CityLearn v2 internals.
 ## Official Sources
 
 - HAPPO: `external/HARL`
-- MASAC/mSAC: `external/MARL`
+- MASAC/mSAC: `external/MARL` (retired from the `factura_v21` campaign,
+  SPEC-015 D-M3-26; kept to reproduce earlier campaigns)
 - MATD3: `external/MATD3implementation`
 - MAAC: `external/MAAC`
 - MARLlib framework: `external/MARLlib`
@@ -73,36 +74,63 @@ env = make_citylearn_v3_env(
 )
 ```
 
-This project's thesis default remains 17 buildings + EV:
+The current thesis campaign passes its dataset explicitly. From the parent
+repository root:
 
 ```python
-from citylearn.v3 import make_citylearn_v3_project_env
+from citylearn.v3 import make_citylearn_v3_env
 
-env = make_citylearn_v3_project_env(scenario="E1", seed=0)
+env = make_citylearn_v3_env(
+    schema_path="data/campaigns/iquitos_v6_trial14/dataset/schema.json",
+    scenario="E1",
+    seed=0,
+)
 ```
 
-## Project Default Environment
+The library's built-in project default (the earlier 17-building Iquitos
+dataset under `CityLearn/data/datasets/` and four backends) is kept only so
+older code and tests keep resolving; it is retired as a thesis input.
 
-The project default v3 environment uses:
+## Thesis Environment (factura_v21, 2026-12-03)
 
-- Schema: `citylearn_iquitos_2023_2025/schema.json`
-- Agents: 17 real Iquitos buildings
-- EV: 185 Mode 3 charger loadpoints embedded in the building spaces; 31
-  camioneta loadpoints are V2G bidirectional and non-camioneta EVs remain
-  charge-only
-- Reward: collaborative team mean by default
+The current thesis environment is built by the parent repository's campaign
+CLI (`python -m uc3m.application.training.cli`, configured by
+`configs/experiments/iquitos.yaml`) and uses:
+
+- Schema: `data/campaigns/iquitos_v6_trial14/dataset/schema.json` of the
+  parent repository
+- Agents: 14 real Iquitos buildings (B02-B05, B07-B10, B12-B17); B01, B06 and
+  B11 left the site (SPEC-016 D-V6-62). Up to trial13 there were 17 buildings.
+- MADRL: HAPPO, MATD3 and MAAC in a single phase; MASAC is retired from the
+  campaign (SPEC-015 D-M3-26) and its backend is kept for earlier campaigns
+- EV: charger loadpoints embedded in the building spaces; pickup (camioneta)
+  loadpoints are bidirectional (V2L/V2B) and motorcycle/mototaxi EVs remain
+  charge-only. The charger inventory is the one of the dataset build manifest.
+- Reward: `thesis_indicators_v8`, collaborative team mean (identical-interest
+  game). Every term and every axis (flexibility, CO2, cost) is normalized by
+  its mean magnitude in the uncontrolled run of the loaded split, including
+  the peak-demand billing in the cost axis reference and a separate reference
+  for the import-weighted carbon term (SPEC-015 D-M3-25), so without control
+  each weighted axis contributes exactly its E1/E2/E3 weight
 - CTDE state: concatenated local observations
 - KPIs: full CityLearn v2 `evaluate_v2` table, plus thesis summary extraction
 
-## Iquitos Dataset Distillation
+## Iquitos Dataset Distillation (historical, 2026-06-04)
 
-The active thesis dataset is generated from real building inputs in
-`CityLearn/data/buildingcsv/` and integrated into
-`CityLearn/data/datasets/citylearn_iquitos_2023_2025/`.
+HISTORICAL (2026-12-03): this section and the next one describe the earlier
+17-building dataset distilled inside this fork. The current thesis dataset is
+`data/campaigns/iquitos_v6_trial14` of the parent repository (14 buildings,
+SPEC-016 D-V6-62), built by the parent's
+`tools/dataset/build_fresh_campaign_dataset.py`; its provenance is in that
+folder's `dataset_build_manifest.json` and `provenance.json`.
+
+The earlier dataset was generated from real building inputs in
+`CityLearn/data/buildingcsv/` and integrated into the library's built-in
+project dataset under `CityLearn/data/datasets/`.
 
 ### Real building parameters (updated 2026-06-04)
 
-`building.csv` provides the authoritative building inventory for all 17 buildings:
+`building.csv` provided the building inventory for the earlier 17 buildings:
 real official names, exact roof areas, CityLearn use types, large cooling systems
 (Chiller Water-Cooled, Multi-Chiller Plant, Clinical Chiller + HEPA,
 DataCenter Precision AC, Industrial Mobile Vessel AC, Scientific Ultra-Freezers -80C),
@@ -155,9 +183,11 @@ Precision AC=2.0, Ultra-Freezers=0.8, splits=2.8).
 
 Full pipeline documentation: `docs/dataset_construction_pipeline.md`.
 
-The validated environment exposes 17 agents, EV actions/observations,
-`state_dim=1856`, 31 bidirectional V2G EV actions and full CityLearn v2 KPI
-tables.
+The earlier validated 17-building environment exposed 17 agents, EV
+actions/observations, `state_dim=1856`, 31 bidirectional V2G EV actions and
+full CityLearn v2 KPI tables. The current 14-building environment has
+`env.num_agents == 14`; its state and action dimensions follow from the
+rebuilt dataset and are not fixed in this document.
 
 ## Training Observation Normalization
 
@@ -170,17 +200,15 @@ audits remain traceable to source data.
 The common training adapter uses CityLearn's `NormalizedObservationWrapper` by
 default. Temporal observations such as `month`, `day_type` and `hour` are
 encoded cyclically, then active observations are min-max scaled to `[0, 1]`.
-For the 17-building Iquitos EV schema, EV observations/actions remain exposed
-and the validated CTDE state dimension is `state_dim=1856`.
+EV observations/actions remain exposed (the earlier 17-building schema had a
+validated CTDE state dimension `state_dim=1856`).
 
 Use `--raw-observations` only to reproduce legacy raw-input runs. The default
-training behavior is normalized input:
-
-```powershell
-python -B CityLearn\scripts\train_citylearn_v3_matd3.py `
-  --schema-path CityLearn\data\datasets\citylearn_iquitos_2023_2025\schema.json `
-  --scenario E1
-```
+training behavior is normalized input. In the current campaign the backends
+are not called by hand: the parent CLI (`uc3m.application.training.cli`)
+starts each attempt through `uc3m.adapters.algorithms.native_entrypoint` with
+the dataset's `normalizer.json` and the native arguments of
+`configs/algorithms/native.yaml`.
 
 ## Thesis Objective KPIs
 
@@ -223,10 +251,13 @@ python -B CityLearn\scripts\validate_citylearn_v3_objectives.py `
 ## Smoke Usage
 
 ```python
-from citylearn.v3 import CityLearnV3ExperimentConfig, make_citylearn_v3_project_env
+from citylearn.v3 import CityLearnV3ExperimentConfig, make_citylearn_v3_env
 
-config = CityLearnV3ExperimentConfig().for_smoke_test()
-env = make_citylearn_v3_project_env(config, scenario="E1", seed=0)
+config = CityLearnV3ExperimentConfig(
+    schema_path="data/campaigns/iquitos_v6_trial14/dataset/schema.json",
+    algorithms=("HAPPO", "MATD3", "MAAC"),
+).for_smoke_test()
+env = make_citylearn_v3_env(config, scenario="E1", seed=0)
 obs, infos = env.reset()
 state = env.state()
 all_citylearn_v2_kpis = env.get_all_kpis()
@@ -265,11 +296,18 @@ python -B CityLearn\scripts\run_citylearn_v3_env_smoke.py `
   --steps 3
 ```
 
+HISTORICAL (2026-12-03): the schema paths above and the `--strict` charger
+counts of the readiness check (31 bidirectional and 154 charge-only EV
+actions) belong to the earlier 17-building dataset. The current dataset
+`data/campaigns/iquitos_v6_trial14` is accepted by the parent repository
+(`dataset_acceptance.json` in that folder and `tests/fresh_training/`); the
+smoke script still accepts its schema through `--schema-path`.
+
 The readiness check verifies:
 
-- CityLearn v3 builds the Iquitos 17-building + EV Dec-POMDP.
+- CityLearn v3 builds the earlier Iquitos 17-building + EV Dec-POMDP.
 - The dataset exposes exactly 31 camioneta V2G loadpoints and 154 charge-only
-  EV loadpoints.
+  EV loadpoints (earlier dataset).
 - CTDE global state and local decentralized observations/actions are exposed.
 - Full CityLearn v2 KPI tables are available.
 - MARLlib imports and registers `citylearn_v3`.
@@ -284,24 +322,39 @@ The readiness check verifies:
 ## Training Launch Boundary
 
 Full training must not be launched as part of file/documentation validation.
-Use smoke checks first. The official 12-job chain is launched only after an
-explicit user confirmation:
+Use smoke checks first. Training is launched only through the parent
+repository's campaign CLI, run from its root, and each stage (pilot,
+hpo_screen, hpo, confirm, sensitivity) needs the owner's explicit
+authorization:
 
-The launchers activate the project environment before spawning training jobs:
+```powershell
+.\.venv39-citylearn-v3\Scripts\python.exe -B -m uc3m.application.training.cli --config configs/experiments/iquitos.yaml --stage prepare
+```
+
+`prepare` builds the DAG and manifests and does not train. The tutorial
+notebook `examples_madrl_v3/madrl_citylearn_v3_tutorial.ipynb` drives the same
+CLI. The PowerShell launcher examples at the end of this section are
+HISTORICAL (2026-12-03): they ran the retired 4 backends x 3 scenarios job
+chain on the earlier 17-building dataset and are kept only as history.
+
+The historical launchers activated the project environment before spawning training jobs:
 `VIRTUAL_ENV` is set to `.venv39-citylearn-v3`, that environment's `Scripts`
 directory is prepended to `PATH`, and `PYTHONPATH` is set to the project root
 plus `CityLearn/`. Each manifest records the resolved `python.exe`,
 `virtual_env` and `pythonpath` under `active_project_environment`.
 
-MASAC and MAAC use the official discrete-action backends, while CityLearn
-buildings expose multi-dimensional continuous control actions. The adapter maps
-each discrete policy output to a compact one-axis CityLearn action basis by
-default (`--discrete-action-mode axis`). This preserves the official backend
-interface without enumerating the exponential cartesian product of all actuator
-bins, which is not memory-tractable for the 17-building EV schema. HAPPO and
-MATD3 remain continuous-action backends.
+MAAC (and MASAC, kept for earlier campaigns) use the official
+discrete-action backends, while CityLearn buildings expose multi-dimensional
+continuous control actions. In the current campaign every backend shares the
+common action grid of `citylearn.v3.action_grid` (SPEC-015 D-M3-7, D-M3-9 and
+D-M3-10): 5 levels per equipment; MAAC chooses one level per equipment
+(`--discrete-action-mode grid`, a multi-discrete head) and HAPPO and MATD3
+keep their continuous output, rounded to the nearest level. The earlier
+default mapped each discrete output to a compact one-axis action basis
+(`--discrete-action-mode axis`) to avoid enumerating the exponential cartesian
+product of all actuator bins.
 
-Verify the launch environment without starting training:
+Historical launcher examples (earlier 17-building dataset; not the current path):
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File CityLearn\scripts\launch_citylearn_v3_official_training.ps1 `
@@ -350,7 +403,8 @@ compatible PyTorch reference backend, not as the original author repository.
 ## MARLlib Adapter
 
 `citylearn.v3.CityLearnV3MARLlibEnv` exposes a Ray/RLlib-style multi-agent
-environment. Because the 17-building EV dataset has heterogeneous observation
+environment. Because the Iquitos EV datasets (17 buildings up to trial13, 14 in
+`iquitos_v6_trial14`) have heterogeneous observation
 and action dimensions, the adapter pads observations/actions to the maximum
 local dimension and slices actions back before stepping CityLearn.
 

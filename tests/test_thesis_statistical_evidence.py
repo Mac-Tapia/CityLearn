@@ -10,7 +10,7 @@ from generate_thesis_objective_evidence import (  # noqa: E402
     ALGORITHM_NAMES,
     algorithm_kpi_score_rows,
     cliffs_delta,
-    pairwise_statistical_rows,
+    mann_whitney_pairwise_rows,
     statistical_omnibus_rows,
     vargha_delaney_a12,
 )
@@ -65,7 +65,7 @@ def test_pairwise_effect_sizes_and_bootstrap_ci_are_oriented_to_algorithm_a():
         _objective_row("HAPPO", "kpi_3", 92.0),
     ])
 
-    pairwise = pairwise_statistical_rows(score_rows, bootstrap_iterations=200)
+    pairwise = mann_whitney_pairwise_rows(score_rows, bootstrap_iterations=200)  # renamed in 17d4f783
     comparison = next(
         row for row in pairwise
         if row["scope"] == "OE3"
