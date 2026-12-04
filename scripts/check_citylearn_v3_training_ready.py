@@ -547,12 +547,6 @@ def _harl_happo_import() -> Dict[str, Any]:
     }
 
 
-def _masac_import() -> str:
-    _prepend(EXTERNAL_ROOT / "MARL" / "src")
-    module = importlib.import_module("runner_msac")
-    return str(Path(module.__file__).resolve())
-
-
 def _maac_import() -> str:
     _prepend(EXTERNAL_ROOT / "MAAC")
     sys.modules.pop("utils", None)
@@ -653,7 +647,6 @@ def main() -> int:
     _record(checks, "marllib_import", _marllib_import)
     _record(checks, "marllib_citylearn_v3_registration", _marllib_registration)
     _record(checks, "harl_happo_import", _harl_happo_import)
-    _record(checks, "masac_import", _masac_import)
     _record(checks, "maac_import", _maac_import)
     _record(checks, "matd3_source_present", _matd3_source_present)
     _record(checks, "matd3_legacy_tf1_training_import", _matd3_legacy_training_import)
@@ -667,7 +660,6 @@ def main() -> int:
         "marllib_import",
         "marllib_citylearn_v3_registration",
         "harl_happo_import",
-        "masac_import",
         "maac_import",
         "matd3_source_present",
         "matd3_pytorch_offpolicy_import",
@@ -677,9 +669,8 @@ def main() -> int:
         python39_required.insert(0, "pip_check")
 
     python39_core_ready = all(checks[name]["ok"] for name in python39_required)
-    four_algorithm_python39_training_imports_ready = (
+    three_algorithm_python39_training_imports_ready = (
         checks["harl_happo_import"]["ok"]
-        and checks["masac_import"]["ok"]
         and checks["maac_import"]["ok"]
         and checks["matd3_pytorch_offpolicy_import"]["ok"]
     )
@@ -687,17 +678,16 @@ def main() -> int:
     report = {
         "project_root": str(PROJECT_ROOT),
         "python39_core_ready": python39_core_ready,
-        "four_algorithm_sources_present": all(
+        "three_algorithm_sources_present": all(
             checks[name]["ok"]
             for name in [
                 "harl_happo_import",
-                "masac_import",
                 "maac_import",
                 "matd3_pytorch_offpolicy_import",
             ]
         ),
         "matd3_pytorch_backend_ready": checks["matd3_pytorch_offpolicy_import"]["ok"],
-        "four_algorithm_python39_training_imports_ready": four_algorithm_python39_training_imports_ready,
+        "three_algorithm_python39_training_imports_ready": three_algorithm_python39_training_imports_ready,
         "matd3_legacy_tf1_required": False,
         "matd3_legacy_tf1_available": checks["matd3_legacy_tf1_training_import"]["ok"],
         "matd3_legacy_tf1_note": "Legacy TensorFlow 1.x MATD3 source is kept for reference; active training uses the PyTorch off-policy backend.",

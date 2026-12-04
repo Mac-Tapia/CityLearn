@@ -64,7 +64,7 @@
     "live_progress_interval": 1000,
     "gpu_optimization": {
       "enabled": true,
-      "strategy": "local4060_fast: visible monitor with LiveOutput=false; 8GB VRAM allows up to 2 scenario jobs; MASAC/MAAC capped at 1; LiveOutput=true is sequential debug mode",
+      "strategy": "local4060_fast: visible monitor with LiveOutput=false; 8GB VRAM allows up to 2 scenario jobs; MAAC capped at 1; LiveOutput=true is sequential debug mode",
       "parallel_envs": false,
       "parallel_envs_note": "Kept disabled for official comparisons because CityLearn v3 artifacts and v2/v3 baselines use one reproducible district rollout per MADRL/scenario."
     },
@@ -73,12 +73,11 @@
     "monitor": "CityLearn/scripts/monitor_citylearn_v3_official_training.ps1",
     "primary_algorithms": [
       "happo",
-      "masac",
       "matd3",
       "maac"
     ],
-    "primary_training_runs": 12,
-    "best_selection_required_line": "Mejor algoritmo MADRL seleccionado: [HAPPO / MASAC / MATD3 / MAAC]",
+    "primary_training_runs": 9,
+    "best_selection_required_line": "Mejor algoritmo MADRL seleccionado: [HAPPO / MATD3 / MAAC]",
     "baseline_comparison": {
       "mode": "project_local_citylearn_v2",
       "internal_citylearn_v2_baseline": "evaluate_v2 written by every MADRL training run into objective_kpis/axis_baseline_comparison/baseline_gain_by_kpi",
@@ -149,40 +148,41 @@
     },
     "profiles": {
       "HAPPO": {
-        "profile_name": "happo_unified_comparable_v4",
+        "profile_name": "happo_thesis_indicators_v8",
         "axis_weight_multipliers": {
           "flex": 1.0,
           "carbon": 1.0,
           "cost": 1.0
         },
-        "team_reward_ratio": 0.7,
         "ev_weight": 0.25,
+        "comfort_weight": 0.25,
         "reward_scale": 1.0,
-        "ramp_weight": 0.35,
-        "peak_weight": 0.45,
-        "bess_cycle_weight": 0.1,
-        "bess_cycle_scale": 0.05,
-        "ev_soc_tolerance": 0.05,
-        "ev_soc_critical_deficit": 0.25,
-        "ev_urgency_hours": 8.0,
-        "ev_departure_deficit_weight": 0.7,
-        "ev_urgency_deficit_weight": 0.3,
-        "ev_idle_deficit_weight": 0.25
-      },
-      "MASAC": {
-        "profile_name": "masac_unified_comparable_v4",
-        "axis_weight_multipliers": {
-          "flex": 1.0,
-          "carbon": 1.0,
-          "cost": 1.0
+        "flex_subweights": {
+          "daily_peak": 0.3333333333333333,
+          "ramp": 0.3333333333333333,
+          "load_factor": 0.3333333333333333,
+          "dso_excess": 0.0
         },
-        "team_reward_ratio": 0.7,
-        "ev_weight": 0.25,
-        "reward_scale": 1.0,
-        "ramp_weight": 0.35,
-        "peak_weight": 0.45,
+        "carbon_subweights": {
+          "carbon_net": 0.3333333333333333,
+          "carbon_delta": 0.3333333333333333,
+          "carbon_ci_import": 0.3333333333333333
+        },
+        "cost_subweights": {
+          "cost_net": 0.3333333333333333,
+          "cost_delta": 0.3333333333333333,
+          "cost_peak_billing": 0.3333333333333333,
+          "cost_price_signal": 0.0
+        },
+        "dso_limit_kw": null,
+        "peak_reference_kw": 25.0,
+        "ramp_reference_kw": 15.0,
+        "import_reference_kwh": 20.0,
+        "building_reference_quantile": 0.95,
+        "term_bound": 4.0,
         "bess_cycle_weight": 0.1,
         "bess_cycle_scale": 0.05,
+        "ev_violation_reference_kwh": 10.0,
         "ev_soc_tolerance": 0.05,
         "ev_soc_critical_deficit": 0.25,
         "ev_urgency_hours": 8.0,
@@ -191,19 +191,41 @@
         "ev_idle_deficit_weight": 0.25
       },
       "MATD3": {
-        "profile_name": "matd3_unified_comparable_v4",
+        "profile_name": "matd3_thesis_indicators_v8",
         "axis_weight_multipliers": {
           "flex": 1.0,
           "carbon": 1.0,
           "cost": 1.0
         },
-        "team_reward_ratio": 0.7,
         "ev_weight": 0.25,
+        "comfort_weight": 0.25,
         "reward_scale": 1.0,
-        "ramp_weight": 0.35,
-        "peak_weight": 0.45,
+        "flex_subweights": {
+          "daily_peak": 0.3333333333333333,
+          "ramp": 0.3333333333333333,
+          "load_factor": 0.3333333333333333,
+          "dso_excess": 0.0
+        },
+        "carbon_subweights": {
+          "carbon_net": 0.3333333333333333,
+          "carbon_delta": 0.3333333333333333,
+          "carbon_ci_import": 0.3333333333333333
+        },
+        "cost_subweights": {
+          "cost_net": 0.3333333333333333,
+          "cost_delta": 0.3333333333333333,
+          "cost_peak_billing": 0.3333333333333333,
+          "cost_price_signal": 0.0
+        },
+        "dso_limit_kw": null,
+        "peak_reference_kw": 25.0,
+        "ramp_reference_kw": 15.0,
+        "import_reference_kwh": 20.0,
+        "building_reference_quantile": 0.95,
+        "term_bound": 4.0,
         "bess_cycle_weight": 0.1,
         "bess_cycle_scale": 0.05,
+        "ev_violation_reference_kwh": 10.0,
         "ev_soc_tolerance": 0.05,
         "ev_soc_critical_deficit": 0.25,
         "ev_urgency_hours": 8.0,
@@ -212,19 +234,41 @@
         "ev_idle_deficit_weight": 0.25
       },
       "MAAC": {
-        "profile_name": "maac_unified_comparable_v4",
+        "profile_name": "maac_thesis_indicators_v8",
         "axis_weight_multipliers": {
           "flex": 1.0,
           "carbon": 1.0,
           "cost": 1.0
         },
-        "team_reward_ratio": 0.7,
         "ev_weight": 0.25,
+        "comfort_weight": 0.25,
         "reward_scale": 1.0,
-        "ramp_weight": 0.35,
-        "peak_weight": 0.45,
+        "flex_subweights": {
+          "daily_peak": 0.3333333333333333,
+          "ramp": 0.3333333333333333,
+          "load_factor": 0.3333333333333333,
+          "dso_excess": 0.0
+        },
+        "carbon_subweights": {
+          "carbon_net": 0.3333333333333333,
+          "carbon_delta": 0.3333333333333333,
+          "carbon_ci_import": 0.3333333333333333
+        },
+        "cost_subweights": {
+          "cost_net": 0.3333333333333333,
+          "cost_delta": 0.3333333333333333,
+          "cost_peak_billing": 0.3333333333333333,
+          "cost_price_signal": 0.0
+        },
+        "dso_limit_kw": null,
+        "peak_reference_kw": 25.0,
+        "ramp_reference_kw": 15.0,
+        "import_reference_kwh": 20.0,
+        "building_reference_quantile": 0.95,
+        "term_bound": 4.0,
         "bess_cycle_weight": 0.1,
         "bess_cycle_scale": 0.05,
+        "ev_violation_reference_kwh": 10.0,
         "ev_soc_tolerance": 0.05,
         "ev_soc_critical_deficit": 0.25,
         "ev_urgency_hours": 8.0,
@@ -323,53 +367,6 @@
         "gamma": 0.9999,
         "gae_lambda": 0.95,
         "clip_param": 0.2
-      }
-    },
-    "MASAC": {
-      "script": "CityLearn/scripts/train_citylearn_v3_masac.py",
-      "backend": "external/MARL",
-      "repository": "https://github.com/puyuan1996/MARL",
-      "training_paradigm": "entropy_regularized_discrete_ctde",
-      "execution_policy": "local_discrete_policy_mapped_to_citylearn_actions",
-      "action_type": "discretized_continuous",
-      "discrete_action_mode": "axis",
-      "discrete_action_note": "Compact one-axis action basis for CityLearn multi-actuator buildings; avoids exponential cartesian action growth in the external discrete backend.",
-      "reward_profile": "MASAC",
-      "cli": {
-        "action_bins": 3,
-        "discrete_action_mode": "axis",
-        "max_replay_buffer_gib": 8.0,
-        "buffer_size": 4,
-        "critic_batch_size": 1,
-        "critic_train_steps": 1,
-        "actor_sample_times": 10,
-        "masac_preload_batch_device": "auto",
-        "rnn_hidden_dim": 64,
-        "qmix_hidden_dim": 32,
-        "hyper_hidden_dim": 64,
-        "live_progress_interval": 250,
-        "cuda": true
-      },
-      "hyperparameters": {
-        "episodes": 50,
-        "n_epoch": 17,
-        "n_episodes_per_epoch": 1,
-        "episode_limit": 8760,
-        "action_bins": 3,
-        "discrete_action_mode": "axis",
-        "critic_batch_size": 1,
-        "critic_train_steps": 1,
-        "actor_sample_times": 10,
-        "masac_preload_batch_device": "auto",
-        "buffer_size": 4,
-        "rnn_hidden_dim": 64,
-        "qmix_hidden_dim": 32,
-        "hyper_hidden_dim": 64,
-        "live_progress_interval": 250,
-        "state_shape": "CityLearn v3 CTDE state_shape",
-        "obs_shape": "CityLearn v3 local obs_shape",
-        "max_replay_buffer_gib": 8.0,
-        "gamma": 0.9999
       }
     },
     "MATD3": {
@@ -490,11 +487,10 @@
   "selection": {
     "candidate_algorithms": [
       "HAPPO",
-      "MASAC",
       "MATD3",
       "MAAC"
     ],
-    "required_report_line": "Mejor algoritmo MADRL seleccionado: [HAPPO / MASAC / MATD3 / MAAC]",
+    "required_report_line": "Mejor algoritmo MADRL seleccionado: [HAPPO / MATD3 / MAAC]",
     "baseline_comparison": {
       "mode": "project_local_citylearn_v2",
       "internal_citylearn_v2_baseline": "evaluate_v2 written by every MADRL training run into objective_kpis/axis_baseline_comparison/baseline_gain_by_kpi",

@@ -3,7 +3,7 @@
 """Exact episode-boundary resume of the HAPPO launcher (SPEC-015 D-M3-14, factura_v17).
 
 The HARL on-policy runner (external/HARL/harl/runners/on_policy_base_runner.py ``run``) is not changed: this
-module patches one runner INSTANCE from the launcher, as masac_runtime_optimizations.py does for MASAC.
+module patches one runner INSTANCE from the launcher.
 
 State that affects later training and is checkpointed after every episode (after ``after_update``):
 

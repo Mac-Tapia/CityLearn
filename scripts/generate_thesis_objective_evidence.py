@@ -29,7 +29,7 @@ if str(CITYLEARN_ROOT) not in sys.path:
     sys.path.insert(0, str(CITYLEARN_ROOT))
 
 
-ALGORITHMS = ("happo", "masac", "matd3", "maac")
+ALGORITHMS = ("happo", "matd3", "maac")
 ALGORITHM_NAMES = tuple(algorithm.upper() for algorithm in ALGORITHMS)
 SCENARIOS = ("E1", "E2", "E3")
 STATISTICAL_ALPHA = 0.05
@@ -988,13 +988,6 @@ def statistical_omnibus_rows(score_rows: Sequence[Mapping[str, Any]]) -> List[Di
                 else shapiro_results["HAPPO"]["p_value"] < STATISTICAL_ALPHA
             ),
             "shapiro_wilk_status_HAPPO": shapiro_results["HAPPO"]["status"],
-            "shapiro_wilk_statistic_MASAC": shapiro_results["MASAC"]["statistic"],
-            "shapiro_wilk_p_value_MASAC": shapiro_results["MASAC"]["p_value"],
-            "shapiro_wilk_normality_rejected_MASAC": (
-                None if shapiro_results["MASAC"]["p_value"] is None
-                else shapiro_results["MASAC"]["p_value"] < STATISTICAL_ALPHA
-            ),
-            "shapiro_wilk_status_MASAC": shapiro_results["MASAC"]["status"],
             "shapiro_wilk_statistic_MATD3": shapiro_results["MATD3"]["statistic"],
             "shapiro_wilk_p_value_MATD3": shapiro_results["MATD3"]["p_value"],
             "shapiro_wilk_normality_rejected_MATD3": (
@@ -1259,7 +1252,6 @@ def enrich_objective_compliance_with_statistics(
         best_algorithm = str(stats_row.get("best_algorithm_by_median_gain", ""))
         normality_violated = as_bool(stats_row.get("normality_assumption_violated_any_group"))
         sw_p_happo = as_float(stats_row.get("shapiro_wilk_p_value_HAPPO"))
-        sw_p_masac = as_float(stats_row.get("shapiro_wilk_p_value_MASAC"))
         sw_p_matd3 = as_float(stats_row.get("shapiro_wilk_p_value_MATD3"))
         sw_p_maac = as_float(stats_row.get("shapiro_wilk_p_value_MAAC"))
 
@@ -1299,7 +1291,6 @@ def enrich_objective_compliance_with_statistics(
             "statistical_best_algorithm_by_median_gain": best_algorithm,
             "normality_assumption_violated_any_group": normality_violated,
             "shapiro_wilk_p_value_HAPPO": sw_p_happo,
-            "shapiro_wilk_p_value_MASAC": sw_p_masac,
             "shapiro_wilk_p_value_MATD3": sw_p_matd3,
             "shapiro_wilk_p_value_MAAC": sw_p_maac,
             "kruskal_p_value": p_value,
@@ -1330,11 +1321,11 @@ def statistical_hypothesis_rows(
 ) -> List[Dict[str, Any]]:
     """Tabla de demostracion de hipotesis con los 4 tests separados.
 
-    Fuente de datos: KPIs de entrenamiento de los 4 MADRL
-    (HAPPO, MASAC, MATD3, MAAC) sobre los 3 ejes OE1/OE2/OE3.
+    Fuente de datos: KPIs de entrenamiento de los 3 MADRL
+    (HAPPO, MATD3, MAAC) sobre los 3 ejes OE1/OE2/OE3.
 
     - Shapiro-Wilk  : normalidad por grupo de algoritmo (analisis_estadistico_madrl.csv)
-    - Kruskal-Wallis: diferencias globales entre los 4 MADRL (analisis_estadistico_madrl.csv)
+    - Kruskal-Wallis: diferencias globales entre los 3 MADRL (analisis_estadistico_madrl.csv)
     - Mann-Whitney U: comparacion por pares, muestras independientes (comparaciones_mwu_madrl.csv)
     - Wilcoxon SR   : comparacion por pares, muestras pareadas (comparaciones_wilcoxon_madrl.csv)
     """
@@ -1372,8 +1363,8 @@ def statistical_hypothesis_rows(
             "dimension": definition["dimension"],
             "hypothesis_or_expected_result": definition["expected_result"],
             "data_source": (
-                "KPIs de entrenamiento de 4 algoritmos MADRL "
-                "(HAPPO, MASAC, MATD3, MAAC) sobre resultados de simulacion CityLearn v3"
+                "KPIs de entrenamiento de 3 algoritmos MADRL "
+                "(HAPPO, MATD3, MAAC) sobre resultados de simulacion CityLearn v3"
             ),
             "observed_compliance_status": compliance.get("objective_compliance_status", ""),
             "observed_demonstration_statement": compliance.get("demonstration_statement", ""),
@@ -1383,7 +1374,6 @@ def statistical_hypothesis_rows(
             "SW_H0": "Los KPI-gains de cada algoritmo MADRL siguen distribucion normal",
             "SW_normality_violated_any_group": omnibus.get("normality_assumption_violated_any_group"),
             "SW_p_value_HAPPO": omnibus.get("shapiro_wilk_p_value_HAPPO"),
-            "SW_p_value_MASAC": omnibus.get("shapiro_wilk_p_value_MASAC"),
             "SW_p_value_MATD3": omnibus.get("shapiro_wilk_p_value_MATD3"),
             "SW_p_value_MAAC": omnibus.get("shapiro_wilk_p_value_MAAC"),
             "SW_conclusion": (
@@ -1393,14 +1383,14 @@ def statistical_hypothesis_rows(
                 if as_bool(omnibus.get("normality_assumption_violated_any_group")) is False
                 else "SW no calculable."
             ),
-            # --- TEST 2: Kruskal-Wallis (omnibus, 4 grupos) ---
+            # --- TEST 2: Kruskal-Wallis (omnibus, 3 grupos) ---
             "KW_test": "Kruskal-Wallis",
-            "KW_H0": f"Las distribuciones de KPI-gains de HAPPO, MASAC, MATD3 y MAAC son identicas en {axis_code}",
+            "KW_H0": f"Las distribuciones de KPI-gains de HAPPO, MATD3 y MAAC son identicas en {axis_code}",
             "KW_H_statistic": omnibus.get("kruskal_h_statistic"),
             "KW_p_value": omnibus.get("kruskal_p_value"),
             "KW_significant_alpha_0_05": omnibus.get("kruskal_significant_alpha_0_05"),
             "KW_conclusion": (
-                f"p={omnibus.get('kruskal_p_value')} < 0.05 → se rechaza H0: existe diferencia entre los 4 MADRL en {axis_code}."
+                f"p={omnibus.get('kruskal_p_value')} < 0.05 → se rechaza H0: existe diferencia entre los 3 MADRL en {axis_code}."
                 if as_bool(omnibus.get("kruskal_significant_alpha_0_05")) is True
                 else f"p={omnibus.get('kruskal_p_value')} >= 0.05 → no se rechaza H0: no se detecta diferencia global en {axis_code}."
                 if as_bool(omnibus.get("kruskal_significant_alpha_0_05")) is False
@@ -1464,8 +1454,8 @@ def statistical_hypothesis_rows(
         "dimension": "Gestion coordinada integral",
         "hypothesis_or_expected_result": "Determinar el mejor MADRL en los tres ejes integrados.",
         "data_source": (
-            "KPIs de entrenamiento de 4 algoritmos MADRL "
-            "(HAPPO, MASAC, MATD3, MAAC) sobre resultados de simulacion CityLearn v3"
+            "KPIs de entrenamiento de 3 algoritmos MADRL "
+            "(HAPPO, MATD3, MAAC) sobre resultados de simulacion CityLearn v3"
         ),
         "observed_compliance_status": "ranking_integrado_por_kpis",
         "observed_demonstration_statement": "La evidencia descriptiva integrada se calcula sobre los KPIs comparables de OE1, OE2 y OE3.",
@@ -1474,7 +1464,6 @@ def statistical_hypothesis_rows(
         "SW_H0": "Los KPI-gains de cada algoritmo MADRL siguen distribucion normal (ALL ejes)",
         "SW_normality_violated_any_group": overall.get("normality_assumption_violated_any_group"),
         "SW_p_value_HAPPO": overall.get("shapiro_wilk_p_value_HAPPO"),
-        "SW_p_value_MASAC": overall.get("shapiro_wilk_p_value_MASAC"),
         "SW_p_value_MATD3": overall.get("shapiro_wilk_p_value_MATD3"),
         "SW_p_value_MAAC": overall.get("shapiro_wilk_p_value_MAAC"),
         "SW_conclusion": (
@@ -1485,12 +1474,12 @@ def statistical_hypothesis_rows(
             else "SW no calculable."
         ),
         "KW_test": "Kruskal-Wallis",
-        "KW_H0": "Las distribuciones de KPI-gains de HAPPO, MASAC, MATD3 y MAAC son identicas (ALL ejes)",
+        "KW_H0": "Las distribuciones de KPI-gains de HAPPO, MATD3 y MAAC son identicas (ALL ejes)",
         "KW_H_statistic": overall.get("kruskal_h_statistic"),
         "KW_p_value": overall.get("kruskal_p_value"),
         "KW_significant_alpha_0_05": overall.get("kruskal_significant_alpha_0_05"),
         "KW_conclusion": (
-            f"p={overall.get('kruskal_p_value')} < 0.05 → diferencia global entre los 4 MADRL (ALL ejes)."
+            f"p={overall.get('kruskal_p_value')} < 0.05 → diferencia global entre los 3 MADRL (ALL ejes)."
             if as_bool(overall.get("kruskal_significant_alpha_0_05")) is True
             else f"p={overall.get('kruskal_p_value')} >= 0.05 → no se detecta diferencia global (ALL ejes)."
             if as_bool(overall.get("kruskal_significant_alpha_0_05")) is False
@@ -1596,14 +1585,6 @@ def backend_rows() -> List[Dict[str, Any]]:
             "evidence_outputs": "training_summary.json, timeseries.csv, trace.csv, objective_kpis.csv, checkpoints",
         },
         {
-            "backend": "MASAC",
-            "source": "external/MARL/src",
-            "training_script": "CityLearn/scripts/train_citylearn_v3_masac.py",
-            "ctde_role": "Estado global estilo SMAC mediante get_state(); politica local discretizada",
-            "action_space": "Accion continua discretizada",
-            "evidence_outputs": "training_summary.json, timeseries.csv, trace.csv, objective_kpis.csv, checkpoints",
-        },
-        {
             "backend": "MATD3",
             "source": "external/off-policy",
             "training_script": "CityLearn/scripts/train_citylearn_v3_matd3.py",
@@ -1645,7 +1626,7 @@ def architecture_rows() -> List[Dict[str, Any]]:
         {
             "component": "Scripts MADRL",
             "path": "CityLearn/scripts/train_citylearn_v3_*.py",
-            "purpose": "Ejecutan HAPPO, MASAC, MATD3 y MAAC sobre CityLearn v3 propuesto",
+            "purpose": "Ejecutan HAPPO, MATD3 y MAAC sobre CityLearn v3 propuesto",
             "thesis_role": "Intervencion computacional experimental",
         },
         {
@@ -1736,13 +1717,13 @@ def marllib_rows() -> List[Dict[str, Any]]:
         },
         {
             "section": "Backends implementados",
-            "content": "El proyecto ejecuta HAPPO, MASAC, MATD3 y MAAC mediante scripts propios conectados a la capa CityLearn v3 propuesta.",
+            "content": "El proyecto ejecuta HAPPO, MATD3 y MAAC mediante scripts propios conectados a la capa CityLearn v3 propuesta.",
             "evidence": "Backends_MADRL.csv; CityLearn/scripts/train_citylearn_v3_*.py",
             "status": "implementado_en_scripts",
         },
         {
             "section": "Limite",
-            "content": "No se afirma que MARLlib sea el motor de ejecucion de todos los entrenamientos si el script usa HARL, MARL/src, off-policy o MAAC externos.",
+            "content": "No se afirma que MARLlib sea el motor de ejecucion de todos los entrenamientos si el script usa HARL, off-policy o MAAC externos.",
             "evidence": "Backends_MADRL.csv",
             "status": "delimitacion_tecnica",
         },
@@ -1801,9 +1782,6 @@ def district_agent_comparison_rows(objective_rows: Sequence[Mapping[str, Any]]) 
             "HAPPO": None,
             "HAPPO_delta": None,
             "HAPPO_improved": None,
-            "MASAC": None,
-            "MASAC_delta": None,
-            "MASAC_improved": None,
             "MATD3": None,
             "MATD3_delta": None,
             "MATD3_improved": None,
@@ -1904,7 +1882,6 @@ def per_building_agent_comparison_rows(building_kpi_rows: Sequence[Mapping[str, 
             "axis": axis,
             "scenario": scenario,
             "HAPPO": None,
-            "MASAC": None,
             "MATD3": None,
             "MAAC": None,
         })
@@ -1952,7 +1929,7 @@ def dataset_code_rows(output_roots: Mapping[str, Path]) -> List[Dict[str, Any]]:
         },
         {
             "source_type": "Scripts de entrenamiento",
-            "name": "HAPPO, MASAC, MATD3, MAAC",
+            "name": "HAPPO, MATD3, MAAC",
             "path": "CityLearn/scripts/train_citylearn_v3_*.py",
             "role": "Generacion de resultados por algoritmo, escenario y semilla.",
             "verification_status": "presente_en_repositorio",

@@ -25,25 +25,27 @@ from pathlib import Path
 from typing import Dict, Iterable, List, Mapping, Optional, Sequence
 
 
-ALGORITHMS = ("happo", "masac", "matd3", "maac")
+# The 3 MADRL of the thesis (owner, 2026-12-03).
+ALGORITHMS = ("happo", "matd3", "maac")
 CITYLEARN_V2_BENCHMARKS = ("PPO", "SAC", "A2C")
 SCENARIOS = ("E1", "E2", "E3")
-HEAVY_ALGORITHMS = {"masac", "maac"}
+HEAVY_ALGORITHMS = {"maac"}
 
-# two_phase_happo_masac: Phase1 HAPPO+MASAC×3 (6 parallel) → Phase2 MATD3+MAAC×3 (Colab A100 80GB).
-LAUNCHER_PROTOCOL_ID = "two_phase_happo_masac_v3"
-TWO_PHASE_P1_HM = ("happo", "masac")
+# two_phase_happo: Phase1 HAPPO×3 → Phase2 MATD3+MAAC×3 (Colab A100 80GB), up to PHASE_WIDTH jobs at once.
+LAUNCHER_PROTOCOL_ID = "two_phase_happo_v4"
+EXECUTION_MODE = "two_phase_happo"
+PHASE_WIDTH = 6
+TWO_PHASE_P1_HM = ("happo",)
 TWO_PHASE_P2_HM = ("matd3", "maac")
 TWO_PHASE_ORDER = (TWO_PHASE_P1_HM, TWO_PHASE_P2_HM)
-FOUR_PHASE_ALGO_ORDER = ("happo", "masac", "matd3", "maac")  # monitor ETA fallback
-# Wall-time priors (min/ep, 6 parallel jobs/fase, A100) for manifest ETA when FPS not yet measured.
+THREE_ALGO_ORDER = ("happo", "matd3", "maac")  # monitor ETA fallback
+# Wall-time priors (min/ep, A100) for manifest ETA when FPS not yet measured.
 EST_MIN_PER_EPISODE_BY_ALGO = {
     "happo": 14.6,   # prior FPS=10 -> 8760/10/60 ~ 14.6 min/ep (on-policy, CPU-bound)
-    "masac": 15.0,   # off-policy GPU: 12 ep replay, batch 1024
     "matd3": 12.2,   # prior FPS=12 -> 8760/12/60 ~ 12.2 min/ep (v4-aligned config)
     "maac": 12.2,    # prior FPS=12 -> 8760/12/60 ~ 12.2 min/ep
 }
-EST_MIN_PER_EPISODE_PHASE = 12.0  # max(HAPPO,MASAC) ≈ 15 but MASAC often bounds phase 1
+EST_MIN_PER_EPISODE_PHASE = 14.6  # HAPPO bounds phase 1
 
 _MANIFEST_LOCK = threading.Lock()
 # Single-owner monitor: with N parallel jobs each running its own proc-wait loop, every
@@ -323,7 +325,6 @@ def configure_environment(root: Path, args: argparse.Namespace) -> Dict[str, obj
         root / "CityLearn",
         root / "CityLearn" / "scripts",
         root / "external" / "HARL",
-        root / "external" / "MARL" / "src",
         root / "external" / "off-policy",
         root / "external" / "MAAC",
     ]
@@ -454,7 +455,6 @@ def smoke_imports() -> Dict[str, object]:
         "citylearn",
         "citylearn.v3.environment",
         "harl",
-        "runner_msac",
         "offpolicy",
         "algorithms.attention_sac",
     ]
@@ -609,52 +609,6 @@ def build_jobs(args: argparse.Namespace, root: Path, output_root: Path, schema_a
         )
         jobs.append(
             {
-                "name": "masac",
-                "scenario": scenario,
-                "script": "CityLearn/scripts/train_citylearn_v3_masac.py",
-                "args": common_args(args, schema_arg=schema_arg, output_root=output_root, algorithm="masac", scenario=scenario)
-                + [
-                    "--episodes",
-                    str(args.episodes),
-                    "--epochs",
-                    str(args.episodes),
-                    "--action-bins",
-                    "3",
-                    "--discrete-action-mode",
-                    "axis",
-                    "--max-replay-buffer-gib",
-                    str(args.masac_max_replay_buffer_gib),
-                    "--buffer-size",
-                    str(args.masac_buffer_size),
-                    "--critic-batch-size",
-                    str(args.masac_critic_batch_size),
-                    "--critic-train-steps",
-                    str(args.masac_critic_train_steps),
-                    "--actor-sample-times",
-                    str(args.masac_actor_sample_times),
-                    "--masac-preload-batch-device",
-                    args.masac_preload_batch_device,
-                    "--actor-lr",
-                    "3e-4",
-                    "--critic-lr",
-                    "5e-4",
-                    "--alpha-lr",
-                    "3e-4",
-                    "--grad-norm-clip",
-                    "1.0",
-                    "--gamma",
-                    "0.9999",
-                    "--rnn-hidden-dim",
-                    str(args.masac_rnn_hidden_dim),
-                    "--qmix-hidden-dim",
-                    str(args.masac_qmix_hidden_dim),
-                    "--hyper-hidden-dim",
-                    str(args.masac_hyper_hidden_dim),
-                ],
-            }
-        )
-        jobs.append(
-            {
                 "name": "matd3",
                 "scenario": scenario,
                 "script": "CityLearn/scripts/train_citylearn_v3_matd3.py",
@@ -746,7 +700,7 @@ def completed_artifact_exists(
     training_root = output_root
     if training_root is None:
         algo_parent = run_path.parent.name.lower()
-        if algo_parent in {"happo", "masac", "matd3", "maac", "maddpg"}:
+        if algo_parent in {"happo", "matd3", "maac", "maddpg"}:
             training_root = run_path.parent.parent
         else:
             training_root = run_path.parent
@@ -833,7 +787,7 @@ def is_retriable_job_failure(
         return False
     if is_sigkill_exit(exit_code) or is_oom_failure(log_path, err_path):
         return True
-    if str(name).lower() in {"maac", "matd3", "masac"} and int(exit_code) == 1:
+    if str(name).lower() in {"maac", "matd3"} and int(exit_code) == 1:
         return is_training_failure(log_path, err_path)
     return False
 
@@ -843,17 +797,7 @@ def make_oom_retry_job(job: Mapping[str, object]) -> Optional[Dict[str, object]]
     name = str(retry["name"])
     args = [str(item) for item in retry["args"]]
 
-    if name == "masac":
-        cur_frac = float(arg_value(args, "--cuda-memory-fraction", "0.14") or 0.14)
-        args = replace_arg(args, "--buffer-size", "2")
-        args = replace_arg(args, "--critic-batch-size", "1")
-        args = replace_arg(args, "--max-replay-buffer-gib", "6.0")
-        args = replace_arg(args, "--rnn-hidden-dim", "64")
-        args = replace_arg(args, "--qmix-hidden-dim", "32")
-        args = replace_arg(args, "--hyper-hidden-dim", "64")
-        args = replace_arg(args, "--masac-preload-batch-device", "cpu")
-        args = replace_arg(args, "--cuda-memory-fraction", str(min(0.28, round(cur_frac * 1.35, 3))))
-    elif name == "matd3":
+    if name == "matd3":
         cur_frac = float(arg_value(args, "--cuda-memory-fraction", "0.14") or 0.14)
         args = replace_arg(args, "--batch-size", "64")
         args = replace_arg(args, "--buffer-size", "2048")
@@ -1391,20 +1335,6 @@ def _phase_cuda_fraction(args: argparse.Namespace) -> float:
     return float(getattr(args, "six_job_cuda_fraction", None) or args.three_job_cuda_fraction)
 
 
-def _masac_cuda_fraction(args: argparse.Namespace) -> float:
-    """MASAC critic/QMIX bursts need a higher per-process cap than HAPPO."""
-    explicit = getattr(args, "six_job_masac_cuda_fraction", None)
-    if explicit is not None:
-        return float(explicit)
-    base = _phase_cuda_fraction(args)
-    vram_gib = float(getattr(args, "_detected_vram_gib", 0.0) or 0.0)
-    if vram_gib >= 90.0:
-        return max(base, 0.22)
-    if vram_gib >= 75.0:
-        return max(base, 0.18)
-    return max(base, 0.16)
-
-
 def _patch_happo_a100_job(job: Mapping[str, object], args: argparse.Namespace) -> Dict[str, object]:
     """On-policy: parallel rollouts (CPU) + GPU PPO updates."""
     return _patch_job_args(
@@ -1417,28 +1347,6 @@ def _patch_happo_a100_job(job: Mapping[str, object], args: argparse.Namespace) -
             "--hidden-size": str(args.happo_hidden_size),
             "--ppo-epoch": str(args.happo_ppo_epoch),
             "--critic-epoch": str(args.happo_critic_epoch),
-        },
-    )
-
-
-def _patch_masac_a100_job(job: Mapping[str, object], args: argparse.Namespace) -> Dict[str, object]:
-    """Off-policy SAC+QMIX: CPU replay (RAM) + GPU compute & batch (Blackwell 96 GiB)."""
-    return _patch_job_args(
-        job,
-        {
-            # Replay buffer stays in CPU RAM; the sampled episode batch is preloaded to GPU
-            # once ('auto', with automatic CPU fallback on OOM) so the 8760-step QMIX unroll
-            # runs on GPU without per-step CPU->GPU copies. Validated by the v4 winning run.
-            "--masac-preload-batch-device": str(args.masac_preload_batch_device),
-            "--cuda-memory-fraction": str(_masac_cuda_fraction(args)),
-            "--buffer-size": str(args.six_job_masac_buffer_size),
-            "--max-replay-buffer-gib": str(args.six_job_masac_max_replay_gib),
-            "--critic-batch-size": str(args.six_job_masac_critic_batch_size),
-            "--critic-train-steps": str(args.masac_critic_train_steps),
-            "--actor-sample-times": str(args.masac_actor_sample_times),
-            "--rnn-hidden-dim": str(args.masac_rnn_hidden_dim),
-            "--qmix-hidden-dim": str(args.masac_qmix_hidden_dim),
-            "--hyper-hidden-dim": str(args.masac_hyper_hidden_dim),
         },
     )
 
@@ -1474,7 +1382,6 @@ def _patch_maac_a100_job(job: Mapping[str, object], args: argparse.Namespace) ->
 
 _ALGO_A100_PATCHERS = {
     "happo": _patch_happo_a100_job,
-    "masac": _patch_masac_a100_job,
     "matd3": _patch_matd3_a100_job,
     "maac": _patch_maac_a100_job,
 }
@@ -1509,7 +1416,7 @@ def _prepare_two_phase_jobs(
     return patched
 
 
-def run_two_phase_happo_masac_jobs(
+def run_two_phase_happo_jobs(
     *,
     root: Path,
     manifest: Dict[str, object],
@@ -1519,14 +1426,13 @@ def run_two_phase_happo_masac_jobs(
     log_dir: Path,
     args: argparse.Namespace,
 ) -> int:
-    """Two phases (6 jobs each): HAPPO+MASAC×3 → MATD3+MAAC×3 on A100 (~70 GiB VRAM budget)."""
+    """Two phases: HAPPO×3 → MATD3+MAAC×3 on A100 (~70 GiB VRAM budget)."""
     cuda_fraction = _phase_cuda_fraction(args)
-    masac_cuda_fraction = _masac_cuda_fraction(args)
     vram_gib = float(getattr(args, "_detected_vram_gib", 0.0) or 80.0)
 
-    # Per-phase CPU budget on a 12-vCPU Colab A100 (6 jobs/phase, no oversubscription):
-    #   Phase 1 (HAPPO+MASAC): HAPPO adds n_rollout_threads SubprocVecEnv workers, so
-    #     demand = 3×(torch + rollout) + 3×torch. With torch=1, rollout=2 → 3×3 + 3×1 = 12.
+    # Per-phase CPU budget on a 12-vCPU Colab A100 (no oversubscription):
+    #   Phase 1 (HAPPO×3): HAPPO adds n_rollout_threads SubprocVecEnv workers, so
+    #     demand = 3×(torch + rollout). With torch=1, rollout=2 → 3×3 = 9.
     #   Phase 2 (MATD3+MAAC): single-env off-policy (no rollout), so torch=2 → 6×2 = 12.
     fallback = int(args.two_phase_torch_threads)
     p1_threads = int(getattr(args, "two_phase_p1_torch_threads", None) or fallback)
@@ -1542,7 +1448,7 @@ def run_two_phase_happo_masac_jobs(
 
     overall_rc = 0
     phase_specs = (
-        (1, TWO_PHASE_P1_HM, "HAPPO+MASAC", p1_threads),
+        (1, TWO_PHASE_P1_HM, "HAPPO", p1_threads),
         (2, TWO_PHASE_P2_HM, "MATD3+MAAC", p2_threads),
     )
     for phase_idx, algo_names, label, phase_threads in phase_specs:
@@ -1558,8 +1464,7 @@ def run_two_phase_happo_masac_jobs(
         print(
             f"\n[launcher] === PHASE {phase_idx}/2 ({label}×3 = {len(phase_jobs)} parallel): "
             f"torch_threads={phase_threads}, cuda_frac={cuda_fraction} "
-            f"(HAPPO/MATD3 ~{cuda_fraction * vram_gib:.0f} GiB/job cap), "
-            f"MASAC cuda_frac={masac_cuda_fraction} (~{masac_cuda_fraction * vram_gib:.0f} GiB/job), "
+            f"(HAPPO/MATD3/MAAC ~{cuda_fraction * vram_gib:.0f} GiB/job cap), "
             f"all start simultaneously (no stagger) ===",
             flush=True,
         )
@@ -1575,15 +1480,6 @@ def run_two_phase_happo_masac_jobs(
                 f"[launcher] HAPPO: hidden={args.happo_hidden_size}, "
                 f"n_rollout_threads={_roll} (SubprocVecEnv, RAM), "
                 f"num_mini_batch={_nmb} (GPU minibatch ~{_ref * args.episode_time_steps} steps)",
-                flush=True,
-            )
-        if "masac" in algo_names:
-            print(
-                f"[launcher] MASAC GPU: buffer={args.six_job_masac_buffer_size} ep, "
-                f"max_replay={args.six_job_masac_max_replay_gib} GiB, "
-                f"batch={args.six_job_masac_critic_batch_size}, "
-                f"rnn={args.masac_rnn_hidden_dim}, "
-                f"cuda_frac={masac_cuda_fraction} (~{masac_cuda_fraction * vram_gib:.0f} GiB/job cap)",
                 flush=True,
             )
         if "matd3" in algo_names:
@@ -1621,7 +1517,7 @@ def run_two_phase_happo_masac_jobs(
 # Backfill priority: lightest phase-2 algorithm first, then by scenario. MAAC uses a
 # smaller RAM buffer and fewer updates than MATD3, so it is the cheapest job to admit
 # the moment a phase-1 slot frees (maximizes GPU/CPU utilization without oversubscribing).
-_BACKFILL_ALGO_WEIGHT = {"maac": 0, "matd3": 1, "happo": 2, "masac": 3}
+_BACKFILL_ALGO_WEIGHT = {"maac": 0, "matd3": 1, "happo": 2}
 
 
 def _job_backfill_weight(job: Mapping[str, object]) -> Tuple[int, str]:
@@ -1671,12 +1567,10 @@ def _run_backfill_schedule(
     """Scenario-paired dynamic backfill with an OR dependency for MATD3.
 
     Per scenario S:
-      * Start phase-1 jobs (HAPPO+MASAC) that are not ``--skip-completed``; completed
+      * Start phase-1 jobs (HAPPO) that are not ``--skip-completed``; completed
         jobs are omitted synchronously (no subprocess, no VRAM) before the pool starts.
-      * MAAC/S becomes eligible when any phase-1 job for S (HAPPO/S or MASAC/S) completes.
-      * MATD3/S becomes eligible when HAPPO/S completes OR MAAC/S completes (OR gate),
-        so MATD3 never has to wait specifically for MAAC if HAPPO already freed a slot,
-        and never has to wait specifically for HAPPO if MAAC finished first.
+      * MAAC/S becomes eligible when the phase-1 job for S (HAPPO/S) completes.
+      * MATD3/S becomes eligible when HAPPO/S completes OR MAAC/S completes (OR gate).
       * Eligible phase-2 jobs are admitted lightest-first (MAAC before MATD3) as soon as
         a concurrency slot frees; phase-2 never starts before a phase-1 job finishes.
     """
@@ -1687,7 +1581,7 @@ def _run_backfill_schedule(
         phase2_index[(str(job.get("name", "")), str(job.get("scenario", "")))] = job
 
     started: set = set()
-    p1_done: set = set()      # scenarios with HAPPO or MASAC completed (unblocks MAAC)
+    p1_done: set = set()      # scenarios with HAPPO completed (unblocks MAAC)
     happo_done: set = set()   # scenarios with HAPPO completed (unblocks MATD3)
     maac_done: set = set()    # scenarios with MAAC completed (unblocks MATD3)
     overall_rc = 0
@@ -1936,9 +1830,9 @@ def run_dynamic_backfill_jobs(
     log_dir: Path,
     args: argparse.Namespace,
 ) -> int:
-    """Elastic single-pool scheduler for two_phase_happo_masac (scenario-paired backfill).
+    """Elastic single-pool scheduler for two_phase_happo (scenario-paired backfill).
 
-    Per scenario S: phase-1 (HAPPO or MASAC) completion makes MAAC/S eligible; MATD3/S
+    Per scenario S: phase-1 (HAPPO) completion makes MAAC/S eligible; MATD3/S
     is eligible when HAPPO/S OR MAAC/S completes (OR dependency). Eligible phase-2 jobs
     are admitted lightest-first as concurrency slots free.
     """
@@ -1946,7 +1840,6 @@ def run_dynamic_backfill_jobs(
     # --happo-n-rollout-threads as None; resolve before any int() use.
     _resolve_auto_happo_rollout_threads(args)
     cuda_fraction = _phase_cuda_fraction(args)
-    masac_cuda_fraction = _masac_cuda_fraction(args)
     vram_gib = float(getattr(args, "_detected_vram_gib", 0.0) or 80.0)
     fallback = int(args.two_phase_torch_threads)
     p1_threads = int(getattr(args, "two_phase_p1_torch_threads", None) or fallback)
@@ -1970,25 +1863,19 @@ def run_dynamic_backfill_jobs(
         return 0
 
     total_jobs = len(phase1_jobs) + len(phase2_jobs)
-    auto_workers = max(1, len(phase1_jobs) or len(phase2_jobs))
+    auto_workers = max(1, min(PHASE_WIDTH, total_jobs))
     requested_cap = int(getattr(args, "max_concurrent_jobs", 0) or 0)
     if requested_cap > 0:
         max_workers = max(1, min(requested_cap, total_jobs))
     else:
         max_workers = auto_workers
 
-    # VRAM-aware clamp: the phase-1 set (HAPPO+MASAC) must fit on the GPU first; only
-    # admit EXTRA phase-2 jobs into the leftover VRAM headroom. A RAM-only cap (e.g.
-    # 177 GiB → 8 jobs) would otherwise prefill the spare slots with phase-2 (MAAC,
-    # lightest-first) at t=0 — i.e. phase 2 enters BEFORE any phase-1 job completes —
-    # and 8 concurrent jobs (3×HAPPO + 3×MASAC + 2×MAAC) would oversubscribe a 96 GiB
-    # GPU. Clamping to the VRAM envelope means phase-2 only enters when a phase-1 slot
-    # frees by completion (unless the GPU genuinely has room to overlap).
+    # VRAM-aware clamp: the phase-1 set (HAPPO×3) must fit on the GPU first; only
+    # admit EXTRA phase-2 jobs into the leftover VRAM headroom. Phase-2 jobs still enter
+    # only after their scenario's HAPPO completes (_run_backfill_schedule eligibility).
     happo_job_gib = cuda_fraction * vram_gib
-    masac_job_gib = masac_cuda_fraction * vram_gib
     n_happo_p1 = sum(1 for j in phase1_jobs if str(j.get("name", "")) == "happo")
-    n_masac_p1 = sum(1 for j in phase1_jobs if str(j.get("name", "")) == "masac")
-    phase1_vram_gib = n_happo_p1 * happo_job_gib + n_masac_p1 * masac_job_gib
+    phase1_vram_gib = n_happo_p1 * happo_job_gib
     usable_vram_gib = 0.92 * vram_gib
     headroom_gib = usable_vram_gib - phase1_vram_gib
     extra_phase2_slots = max(0, int(headroom_gib // max(happo_job_gib, 1e-6)))
@@ -2004,13 +1891,12 @@ def run_dynamic_backfill_jobs(
         max_workers = vram_cap
 
     print(
-        f"\n[launcher] === DYNAMIC BACKFILL (two_phase_happo_masac): "
-        f"start {len(phase1_jobs)} phase-1 (HAPPO+MASAC); per scenario MAAC is eligible "
-        f"when its phase-1 pair finishes, and MATD3 is eligible when HAPPO OR MAAC "
+        f"\n[launcher] === DYNAMIC BACKFILL (two_phase_happo): "
+        f"start {len(phase1_jobs)} phase-1 (HAPPO); per scenario MAAC is eligible "
+        f"when its HAPPO job finishes, and MATD3 is eligible when HAPPO OR MAAC "
         f"finishes ({len(phase2_jobs)} phase-2 jobs total, admitted lightest-first). "
         f"Phase 2 never starts before a phase-1 job finishes. concurrency cap={max_workers} "
-        f"(HAPPO/MATD3/MAAC ~{cuda_fraction * vram_gib:.0f} GiB/job, "
-        f"MASAC ~{masac_cuda_fraction * vram_gib:.0f} GiB/job) ===",
+        f"(HAPPO/MATD3/MAAC ~{cuda_fraction * vram_gib:.0f} GiB/job) ===",
         flush=True,
     )
     if phase2_jobs:
@@ -2151,7 +2037,6 @@ def make_manifest(
     scenarios = scenario_list(args.scenario)
     vram_gib = float(gpu_info.get("memory_total_gib") or getattr(args, "_detected_vram_gib", 0.0) or 80.0)
     cuda_frac = float(getattr(args, "six_job_cuda_fraction", 0.14) or 0.14)
-    masac_frac = _masac_cuda_fraction(args)
     return {
         "started_at": utc_now(),
         "completed_at": None,
@@ -2168,11 +2053,11 @@ def make_manifest(
         "torch": torch_info.get("torch_version"),
         "cuda": bool(args.cuda),
         "algorithm_family": "MADRL",
-        "execution": "two_phase_happo_masac",
+        "execution": EXECUTION_MODE,
         "parallelization": {
-            "execution_mode": "two_phase_happo_masac",
+            "execution_mode": EXECUTION_MODE,
             "two_phase_algo_groups": [list(TWO_PHASE_P1_HM), list(TWO_PHASE_P2_HM)],
-            "jobs_per_phase": 6,
+            "jobs_per_phase": PHASE_WIDTH,
             "max_concurrent_jobs": int(getattr(args, "max_concurrent_jobs", 0) or 0),
             "dynamic_backfill": bool(getattr(args, "dynamic_backfill", True)),
             "requested": args.parallel_scenarios > 1,
@@ -2182,27 +2067,21 @@ def make_manifest(
             "two_phase_p1_torch_threads": getattr(args, "two_phase_p1_torch_threads", 1),
             "two_phase_p2_torch_threads": getattr(args, "two_phase_p2_torch_threads", 2),
             "six_job_cuda_fraction": cuda_frac,
-            "six_job_masac_buffer_size": getattr(args, "six_job_masac_buffer_size", 12),
-            "six_job_masac_max_replay_gib": getattr(args, "six_job_masac_max_replay_gib", 18.0),
-            "six_job_masac_critic_batch_size": getattr(args, "six_job_masac_critic_batch_size", 1),
-            "six_job_masac_cuda_fraction": masac_frac,
-            "two_phase_masac_cuda_fraction": masac_frac,
             "gpu_vram_gib": vram_gib,
             "strategy": (
                 (
-                    "dynamic_backfill: start 6 (HAPPO+MASAC x3); per scenario MAAC is "
-                    "eligible when its phase-1 pair finishes, and MATD3 is eligible when "
+                    "dynamic_backfill: start 3 (HAPPO x3); per scenario MAAC is "
+                    "eligible when its HAPPO job finishes, and MATD3 is eligible when "
                     "HAPPO OR MAAC finishes (OR dependency, lightest-first admission). "
                     "Phase 2 never starts before a phase-1 job finishes; "
-                    f"cap=6 | VRAM {vram_gib:.0f} GiB | HAPPO/MATD3/MAAC cap "
-                    f"{cuda_frac * vram_gib:.0f} GiB/job | MASAC cap {masac_frac * vram_gib:.0f} GiB/job"
+                    f"cap={PHASE_WIDTH} | VRAM {vram_gib:.0f} GiB | HAPPO/MATD3/MAAC cap "
+                    f"{cuda_frac * vram_gib:.0f} GiB/job"
                 )
                 if bool(getattr(args, "dynamic_backfill", True))
                 else (
-                    "two_phase_happo_masac: Phase1=HAPPO+MASAC x3 (6 parallel, no stagger); "
+                    "two_phase_happo: Phase1=HAPPO x3 (3 parallel, no stagger); "
                     "Phase2=MATD3+MAAC x3 (6 parallel, no stagger); "
-                    f"VRAM {vram_gib:.0f} GiB | HAPPO cap {cuda_frac * vram_gib:.0f} GiB/job | "
-                    f"MASAC cap {masac_frac * vram_gib:.0f} GiB/job"
+                    f"VRAM {vram_gib:.0f} GiB | HAPPO/MATD3/MAAC cap {cuda_frac * vram_gib:.0f} GiB/job"
                 )
             ),
             "est_min_per_episode_by_algo": dict(EST_MIN_PER_EPISODE_BY_ALGO),
@@ -2227,10 +2106,6 @@ def make_manifest(
         },
         "algorithm_resource_limits": {
             "happo_hidden_size": args.happo_hidden_size,
-            "masac_max_replay_buffer_gib": args.masac_max_replay_buffer_gib,
-            "masac_buffer_size": args.masac_buffer_size,
-            "masac_critic_batch_size": args.masac_critic_batch_size,
-            "masac_preload_batch_device": args.masac_preload_batch_device,
             "matd3_batch_size": args.matd3_batch_size,
             "matd3_buffer_size": args.matd3_buffer_size,
             "maac_batch_size": args.maac_batch_size,
@@ -2278,7 +2153,7 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     parser.add_argument("--torch-threads", default=2, type=int)
     parser.add_argument("--parallel-scenarios", default=3, type=int,
                         help="Number of scenarios to run concurrently per algorithm. "
-                             "Set to 1 for sequential. A100-80GB: 3 is safe (MASAC uses CPU buffer).")
+                             "Set to 1 for sequential. A100-80GB: 3 is safe.")
     parser.add_argument("--live-progress-interval", default=5000, type=int)
     parser.add_argument("--live-heartbeat-seconds", default=120, type=int)
     parser.add_argument("--artifact-profile", default="efficient", choices=("full", "efficient", "minimal"))
@@ -2317,16 +2192,16 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
         default=0,
         type=int,
         help="Override the dynamic-backfill concurrency cap (default 0 = auto = phase width, 6). "
-        "Raising it lets phase 2 (MATD3+MAAC) overlap phase 1 (HAPPO+MASAC) to use idle vCPUs on "
+        "Raising it lets more phase-2 (MATD3+MAAC) jobs overlap phase 1 (HAPPO) to use idle vCPUs on "
         "machines with more cores than Colab (e.g. H100 ~26 vCPU). RAM-bound: each phase-2 job is "
         "~18 GiB resident, so keep total under system RAM (e.g. 8 jobs ~144 GiB on a 177 GiB box). "
         "Does NOT raise per-job FPS (CityLearn env.step is single-threaded); only shortens the "
         "sweep makespan by overlapping the two phases.",
     )
 
-    # ── A100-SXM4-80GB hyperparameters (two_phase_happo_masac primary) ─────────
-    # Two phases (6 jobs each): Phase1 HAPPO+MASAC, Phase2 MATD3+MAAC.
-    # 6 × cuda_fraction × 80 GiB ≈ 58 GiB cap at 0.12; MASAC replay ~11 GiB/job RAM (buf=8).
+    # ── A100-SXM4-80GB hyperparameters (two_phase_happo primary) ─────────
+    # Two phases: Phase1 HAPPO×3, Phase2 MATD3+MAAC×3.
+    # 6 × cuda_fraction × 80 GiB ≈ 58 GiB cap at 0.12.
     # Notebook Sección 6 is the single source of truth; these defaults match launcher_base_args().
     parser.add_argument("--happo-hidden-size", default=512, type=int,
                         help="HAPPO [512,512]; stable with n_rollout_threads=2 on A100.")
@@ -2342,24 +2217,6 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
                         help="HAPPO PPO actor epochs/update (10 aprovecha GPU ociosa; HARL default=5).")
     parser.add_argument("--happo-critic-epoch", default=10, type=int,
                         help="HAPPO critic epochs/update (10 aprovecha GPU ociosa; HARL default=5).")
-    parser.add_argument("--masac-max-replay-buffer-gib", default=8.0, type=float)
-    parser.add_argument("--masac-buffer-size", default=2, type=int,
-                        help="Episodes in replay buffer (2 = stable Iquitos profile for 8760-step QMIX).")
-    parser.add_argument("--masac-critic-batch-size", default=1, type=int,
-                        help="MASAC episodes per QMIX update (NOT transitions; use 1 for 8760-step CityLearn).")
-    parser.add_argument("--masac-critic-train-steps", default=1, type=int,
-                        help="Critic passes per env epoch (1 for 8760-step episodes in 6-parallel).")
-    parser.add_argument("--masac-actor-sample-times", default=1, type=int,
-                        help="Actor samples per env epoch (backend caps at 1 for CityLearn).")
-    parser.add_argument("--masac-rnn-hidden-dim", default=64, type=int,
-                        help="GRU hidden; 64 is stable for 8760-step CityLearn QMIX in 6-parallel.")
-    parser.add_argument("--masac-qmix-hidden-dim", default=32, type=int,
-                        help="QMIX mixing hidden dim (32 for long CityLearn episodes).")
-    parser.add_argument("--masac-hyper-hidden-dim", default=64, type=int,
-                        help="Hypernetwork hidden dim for QMIX weights.")
-    parser.add_argument("--masac-preload-batch-device", default="auto", choices=("auto", "cuda", "cpu"),
-                        help="auto: replay in CPU RAM + episode batch on GPU (OOM falls back to CPU). "
-                             "Use cpu to force replay+batch on CPU; cuda to force GPU (single-job).")
     parser.add_argument("--matd3-batch-size", default=256, type=int,
                         help="MATD3 batch aligned to the v4 winning run (stable 3/3 exit_code=0).")
     parser.add_argument("--matd3-buffer-size", default=4096, type=int,
@@ -2380,9 +2237,9 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
                         help="12 gradient steps per update (stable 6-parallel burst).")
     parser.add_argument(
         "--execution-mode",
-        default="two_phase_happo_masac",
-        choices=("two_phase_happo_masac",),
-        help="Colab A100 official: Phase1 HAPPO+MASAC×3, Phase2 MATD3+MAAC×3 (6 parallel each, no stagger).",
+        default=EXECUTION_MODE,
+        choices=(EXECUTION_MODE,),
+        help="Colab A100 official: Phase1 HAPPO×3, Phase2 MATD3+MAAC×3 (no stagger).",
     )
     parser.add_argument(
         "--two-phase-torch-threads",
@@ -2394,8 +2251,8 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
         "--two-phase-p1-torch-threads",
         default=None,
         type=int,
-        help="Phase 1 (HAPPO+MASAC) torch threads/job. HAPPO adds rollout workers, so "
-        "1 keeps 3×(1+rollout)+3×1 ≈ 12 vCPU without oversubscription. "
+        help="Phase 1 (HAPPO) torch threads/job. HAPPO adds rollout workers; the auto value "
+        "keeps the historical 3×(t+rollout)+3×t vCPU budget (see _resolve_auto_two_phase_threads). "
         "Default None = auto from usable vCPUs (12 vCPU->1, ~26 vCPU->2); explicit value wins.",
     )
     parser.add_argument(
@@ -2413,55 +2270,7 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
         help="Per-process VRAM cap for HAPPO/MATD3/MAAC (fraction of total VRAM).",
     )
     parser.add_argument(
-        "--six-job-masac-cuda-fraction",
-        default=None,
-        type=float,
-        help="Per-process VRAM cap for MASAC only (higher than HAPPO; QMIX unrolls 8760 steps/episode on GPU).",
-    )
-    parser.add_argument(
-        "--six-job-masac-buffer-size",
-        default=2,
-        type=int,
-        help="MASAC replay episodes in 6-job phase (2 = stable Iquitos profile).",
-    )
-    parser.add_argument(
-        "--six-job-masac-max-replay-gib",
-        default=8.0,
-        type=float,
-        help="MASAC replay cap GiB per job in 6-job phase (must exceed buffer estimate).",
-    )
-    parser.add_argument(
-        "--six-job-masac-critic-batch-size",
-        default=1,
-        type=int,
-        help="MASAC episodes per QMIX update in 6-job phase (1 for CityLearn 8760-step episodes).",
-    )
-    parser.add_argument(
         "--three-job-cuda-fraction",
-        default=0.12,
-        type=float,
-        help="Deprecated alias for --six-job-cuda-fraction.",
-    )
-    parser.add_argument(
-        "--three-job-masac-buffer-size",
-        default=12,
-        type=int,
-        help="Deprecated alias for --six-job-masac-buffer-size.",
-    )
-    parser.add_argument(
-        "--three-job-masac-max-replay-gib",
-        default=18.0,
-        type=float,
-        help="Deprecated alias for --six-job-masac-max-replay-gib.",
-    )
-    parser.add_argument(
-        "--three-job-masac-critic-batch-size",
-        default=1,
-        type=int,
-        help="Deprecated alias for --six-job-masac-critic-batch-size.",
-    )
-    parser.add_argument(
-        "--two-phase-masac-cuda-fraction",
         default=0.12,
         type=float,
         help="Deprecated alias for --six-job-cuda-fraction.",
@@ -2520,13 +2329,13 @@ def _resolve_auto_two_phase_threads(args: argparse.Namespace) -> None:
     mirrors the notebook auto-tuner and NEVER oversubscribes — including the dynamic
     backfill OVERLAP window, where phase 2 streams in one-for-one as phase 1 frees slots
     (run_dynamic_backfill_jobs / _run_backfill_schedule):
-      * Phase 1 = 3 HAPPO (torch + rollout workers) + 3 MASAC (torch). Pick the largest
-        torch_t in {1,2} with 3*(torch_t + rollout) + 3*torch_t <= usable_vcpus.
+      * Phase 1 = 3 HAPPO (torch + rollout workers). Pick the largest torch_t in {1,2}
+        with 3*(torch_t + rollout) + 3*torch_t <= usable_vcpus (vCPU budget 3+3 measured in
+        2026-11 for a two-phase layout; kept as a conservative bound).
       * Phase 2 = 6 single-env jobs (no rollout). Two caps apply; we take the min:
           - isolated (all phase 1 done): 6*torch_t <= usable_vcpus -> usable_vcpus // 6.
-          - backfill overlap worst case: the lightest 3 MASAC may finish first, so up to
-            3 HAPPO stay running while 3 phase-2 jobs are admitted; require
-            3*(p1 + rollout) + 3*torch_t <= usable_vcpus
+          - backfill overlap bound: up to 3 HAPPO running next to 3 phase-2 jobs;
+            require 3*(p1 + rollout) + 3*torch_t <= usable_vcpus
             -> (usable_vcpus - 3*(p1 + rollout)) // 3.
     On a 12-vCPU A100 (rollout=2, p1=1) this yields (p1=1, p2=1); on a ~26-vCPU runtime
     (rollout=4, p1=2) it yields (p1=2, p2=2) so the worst overlap mix (3xHAPPO + 3xphase-2
@@ -2552,9 +2361,7 @@ def _resolve_auto_two_phase_threads(args: argparse.Namespace) -> None:
     if getattr(args, "two_phase_p2_torch_threads", None) is None:
         # Isolated phase-2 (6 MATD3/MAAC, no HAPPO left): 6 * p2 <= vcpus.
         p2_isolated = max(1, vcpus // 6)
-        # Dynamic-backfill worst overlap: 3 HAPPO still running (torch+rollout each)
-        # when the last 3 MASAC finish and admit 3 phase-2 jobs one-for-one
-        # (_run_backfill_schedule gate at ~1449: phase2_started < phase1_completed).
+        # Dynamic-backfill overlap bound: 3 HAPPO (torch+rollout each) next to 3 phase-2 jobs.
         p2_overlap = max(1, (vcpus - happo_overlap_demand) // 3) if happo_overlap_demand < vcpus else 1
         args.two_phase_p2_torch_threads = min(p2_isolated, p2_overlap)
         _p2_auto = True
@@ -2576,17 +2383,6 @@ def _resolve_auto_two_phase_threads(args: argparse.Namespace) -> None:
             f"backfill overlap worst-case {d_overlap}/{vcpus} vCPU",
             flush=True,
         )
-
-
-def _sync_six_job_masac_defaults(args: argparse.Namespace) -> None:
-    """Keep build_jobs and phase patchers aligned on six-job MASAC caps."""
-    args.masac_buffer_size = int(getattr(args, "six_job_masac_buffer_size", args.masac_buffer_size))
-    args.masac_max_replay_buffer_gib = float(
-        getattr(args, "six_job_masac_max_replay_gib", args.masac_max_replay_buffer_gib)
-    )
-    args.masac_critic_batch_size = int(
-        getattr(args, "six_job_masac_critic_batch_size", args.masac_critic_batch_size)
-    )
 
 
 def _load_protocol_guard():
@@ -2613,7 +2409,7 @@ def _assert_launcher_self() -> None:
     if "MADRL_CityLearn_v3" in str(script):
         raise RuntimeError(f"Launcher en clone legacy Drive: {script}")
     src = script.read_text(encoding="utf-8")
-    if LAUNCHER_PROTOCOL_ID not in src or "run_two_phase_happo_masac_jobs" not in src:
+    if LAUNCHER_PROTOCOL_ID not in src or "run_two_phase_happo_jobs" not in src:
         raise RuntimeError(f"Launcher corrupto o legacy: {script}")
 
 
@@ -2621,7 +2417,6 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     args = parse_args(argv)
     _resolve_auto_happo_rollout_threads(args)
     _resolve_auto_two_phase_threads(args)
-    _sync_six_job_masac_defaults(args)
     _assert_launcher_self()
     script_path = Path(__file__).resolve()
     print(
@@ -2629,9 +2424,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         f"script_path={script_path}",
         flush=True,
     )
-    if args.execution_mode != "two_phase_happo_masac":
+    if args.execution_mode != EXECUTION_MODE:
         print(
-            f"[launcher] FATAL: execution_mode={args.execution_mode!r} — solo two_phase_happo_masac",
+            f"[launcher] FATAL: execution_mode={args.execution_mode!r} — solo {EXECUTION_MODE}",
             flush=True,
         )
         return 2
@@ -2725,10 +2520,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         print(f"Dry run completed: {status_path}", flush=True)
         return 0
 
-    if args.execution_mode != "two_phase_happo_masac":
+    if args.execution_mode != EXECUTION_MODE:
         raise ValueError(
             f"Unsupported execution_mode={args.execution_mode!r}. "
-            "Colab A100 launcher only supports two_phase_happo_masac."
+            f"Colab A100 launcher only supports {EXECUTION_MODE}."
         )
 
     try:
@@ -2743,7 +2538,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 args=args,
             )
         else:
-            overall_rc = run_two_phase_happo_masac_jobs(
+            overall_rc = run_two_phase_happo_jobs(
                 root=root,
                 manifest=manifest,
                 status_path=status_path,

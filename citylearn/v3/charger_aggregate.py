@@ -1,8 +1,8 @@
 """Charger observations aggregated per vehicle class (SPEC-016 D-V6-49), for every MADRL of the v3 layer.
 
-With one block of observations per socket, an iquitos_v6 agent observed up to 355 values and MASAC no longer
-fitted an 80 GB GPU. Each socket stays its own action; the observation keeps every non-charger value of the
-building and replaces the seven values of each socket by five per vehicle class of the building:
+With one block of observations per socket, an iquitos_v6 agent observed up to 355 values and, in 2026-11, the
+training no longer fitted in memory on an 80 GB GPU. Each socket stays its own action; the
+observation keeps every non-charger value of the building and replaces the seven values of each socket by five per vehicle class of the building:
 
 - ``ev_<class>_occupied_fraction``: sockets with a connected vehicle / sockets of the class;
 - ``ev_<class>_soc_mean``: mean SOC of the connected vehicles (0 when none);

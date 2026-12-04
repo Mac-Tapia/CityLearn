@@ -1,8 +1,6 @@
 """Validate CityLearn v3 MADRL reward profiles by algorithm and axis.
 
-The library keeps the four v3 backends (HAPPO, MASAC, MATD3, MAAC), so this validator covers all four. The
-thesis campaign factura_v21 trains only HAPPO, MATD3 and MAAC (SPEC-015 D-M3-26); the MASAC backend stays
-to reproduce earlier campaigns."""
+Covers the 3 MADRL built into the v3 layer (HAPPO, MATD3, MAAC), the ones the thesis campaign trains."""
 # This white-box validator intentionally verifies the reward's internal EV
 # component terms in addition to its public aggregate.
 # pylint: disable=protected-access
@@ -24,8 +22,14 @@ CITYLEARN_ROOT = SCRIPT_PATH.parents[1]
 if str(CITYLEARN_ROOT) not in sys.path:
     sys.path.insert(0, str(CITYLEARN_ROOT))
 
+import yaml
+
 from citylearn.reward_function import CityLearnV3MADRLRewardFunction
 from citylearn.v3.environment import describe_environment, make_citylearn_v3_project_env
+from citylearn.v3.reward import CITYLEARN_V3_MADRL_REWARD_PROFILES, CITYLEARN_V3_REWARD_PROFILE_VERSION
+
+TRAINING_CONFIG_YAML = CITYLEARN_ROOT / "configs" / "citylearn_v3_madrl_training.yaml"
+TRAINING_CONFIG_JSON = CITYLEARN_ROOT / "configs" / "citylearn_v3_madrl_training.json"
 
 
 EXPECTED_AXIS_WEIGHTS = {
@@ -42,21 +46,39 @@ EXPECTED_PRIORITY_ORDER = {
     "E3": ("cost", "carbon", "flex"),
 }
 
-EXPECTED_PROFILE = {
-    "team_reward_ratio": 0.70,
-    "ev_weight": 0.25,
-    "reward_scale": 1.00,
-    "ramp_weight": 0.35,
-    "peak_weight": 0.45,
-    "bess_cycle_weight": 0.10,
-    "bess_cycle_scale": 0.05,
-    "ev_soc_tolerance": 0.05,
-    "ev_soc_critical_deficit": 0.25,
-    "ev_urgency_hours": 8.0,
-    "ev_departure_deficit_weight": 0.70,
-    "ev_urgency_deficit_weight": 0.30,
-    "ev_idle_deficit_weight": 0.25,
-}
+# The expected profile of each MADRL is the one defined in citylearn/v3/reward.py; the training configuration
+# (YAML and JSON) must declare exactly the same profile, so the code is the single source of the values.
+def expected_profile(algorithm: str) -> dict:
+    return dict(CITYLEARN_V3_MADRL_REWARD_PROFILES.get(algorithm, CITYLEARN_V3_MADRL_REWARD_PROFILES["MADRL"]))
+
+
+def configured_profiles() -> dict:
+    with TRAINING_CONFIG_YAML.open("r", encoding="utf-8") as file:
+        yaml_profiles = dict((yaml.safe_load(file) or {}).get("reward", {}).get("profiles", {}))
+    with TRAINING_CONFIG_JSON.open("r", encoding="utf-8") as file:
+        json_profiles = dict(json.load(file).get("reward", {}).get("profiles", {}))
+    return {"yaml": yaml_profiles, "json": json_profiles}
+
+
+def _same_value(actual: Any, expected: Any) -> bool:
+    if isinstance(expected, Mapping):
+        return isinstance(actual, Mapping) and set(actual) == set(expected) and all(
+            _same_value(actual[key], value) for key, value in expected.items()
+        )
+    if expected is None or isinstance(expected, str):
+        return actual == expected
+    try:
+        return bool(np.isclose(float(actual), float(expected), atol=1.0e-9))
+    except (TypeError, ValueError):
+        return False
+
+
+def compare_profile(label: str, actual: Mapping[str, Any], expected: Mapping[str, Any], errors: list[str]) -> None:
+    for key in sorted(set(actual) ^ set(expected)):
+        errors.append(f"{label}: profile key {key!r} {'missing' if key in expected else 'not in the code profile'}")
+    for key in sorted(set(actual) & set(expected)):
+        if not _same_value(actual[key], expected[key]):
+            errors.append(f"{label}: profile {key}={actual[key]!r}, expected {expected[key]!r}")
 
 
 def parse_args():
@@ -66,8 +88,8 @@ def parse_args():
     parser.add_argument(
         "--algorithms",
         nargs="+",
-        choices=("HAPPO", "MASAC", "MATD3", "MAAC"),
-        default=("HAPPO", "MASAC", "MATD3", "MAAC"),
+        choices=("HAPPO", "MATD3", "MAAC"),
+        default=("HAPPO", "MATD3", "MAAC"),
         help="Optional subset for a faster integration check.",
     )
     parser.add_argument(
@@ -84,7 +106,7 @@ def parse_args():
 def validate_reinforced_ev_soc_penalty(errors: list[str]) -> dict:
     reward_function = CityLearnV3MADRLRewardFunction(
         {"central_agent": False},
-        algorithm="MASAC",
+        algorithm="MAAC",
         scenario="E3",
     )
     observation = {
@@ -184,6 +206,13 @@ def main() -> int:
     errors = []
     hierarchical_design_check = validate_hierarchical_design(errors)
     ev_soc_penalty_check = validate_reinforced_ev_soc_penalty(errors)
+    config_profiles = configured_profiles()
+    for algorithm in algorithms:
+        for source, profiles in config_profiles.items():
+            if algorithm not in profiles:
+                errors.append(f"{algorithm}: no reward profile in the training config {source}")
+            else:
+                compare_profile(f"{algorithm}/config_{source}", profiles[algorithm], expected_profile(algorithm), errors)
 
     for algorithm in algorithms:
         for scenario in scenarios:
@@ -209,7 +238,7 @@ def main() -> int:
                 axis_weights = raw_axis_weights if isinstance(raw_axis_weights, Mapping) else {}
                 raw_profile = metadata.get("profile")
                 profile = raw_profile if isinstance(raw_profile, Mapping) else {}
-                expected_profile_name = f"{algorithm.lower()}_unified_comparable_v4"
+                expected_profile_name = f"{algorithm.lower()}_{CITYLEARN_V3_REWARD_PROFILE_VERSION}"
 
                 if metadata.get("function") != "CityLearnV3MADRLRewardFunction":
                     errors.append(f"{algorithm}/{scenario}: reward function is {metadata.get('function')}")
@@ -232,10 +261,7 @@ def main() -> int:
                     if not np.isclose(actual_value, expected_value, atol=1.0e-9):
                         errors.append(f"{algorithm}/{scenario}: axis {key}={actual_value}, expected {expected_value}")
 
-                for key, expected_value in EXPECTED_PROFILE.items():
-                    actual_value = float(profile.get(key, np.nan))
-                    if not np.isclose(actual_value, expected_value, atol=1.0e-9):
-                        errors.append(f"{algorithm}/{scenario}: profile {key}={actual_value}, expected {expected_value}")
+                compare_profile(f"{algorithm}/{scenario}", profile, expected_profile(algorithm), errors)
 
                 reward_values = np.asarray(list(rewards.values()), dtype=float)
                 if not np.all(np.isfinite(reward_values)):
@@ -246,10 +272,7 @@ def main() -> int:
                     "scenario": scenario,
                     "reward_function": metadata.get("function"),
                     "profile": profile.get("profile_name"),
-                    "profile_parameters": {
-                        key: profile.get(key)
-                        for key in EXPECTED_PROFILE
-                    },
+                    "profile_parameters": dict(profile),
                     "axis_weights": axis_weights,
                     "weighting_method": metadata.get("weighting_method"),
                     "hierarchy_levels": metadata.get("hierarchy_levels"),
@@ -270,8 +293,9 @@ def main() -> int:
             "expected_reward_function": "CityLearnV3MADRLRewardFunction",
             "expected_axis_weights": EXPECTED_AXIS_WEIGHTS,
             "hierarchical_design_check": hierarchical_design_check,
-            "expected_profile": EXPECTED_PROFILE,
-            "expected_profile_policy": "unified_comparable_v4 for statistical comparability across MADRL backends with reinforced EV SOC service and BESS cycle penalty",
+            "expected_profile_source": "citylearn/v3/reward.py CITYLEARN_V3_MADRL_REWARD_PROFILES",
+            "expected_profile_version": CITYLEARN_V3_REWARD_PROFILE_VERSION,
+            "expected_profile_policy": "one profile shared by the 3 MADRL for statistical comparability; the training config YAML/JSON must declare the same profile",
             "reinforced_ev_soc_penalty_check": ev_soc_penalty_check,
         },
         "rows": rows,

@@ -99,7 +99,7 @@ if ($IsLocal8GbGpu -and -not $AllowGpuOversubscription) {
         $MaxConcurrentHeavyJobs = 1
         $Local8GbConcurrencyAdjusted = $true
     }
-    $Local8GbConcurrencyNote = "8GB VRAM profile allows up to 2 concurrent scenario jobs and keeps MASAC/MAAC heavy stages at 1; visible monitoring is parallel-safe, while LiveOutput=true is sequential debug display."
+    $Local8GbConcurrencyNote = "8GB VRAM profile allows up to 2 concurrent scenario jobs and keeps MAAC heavy stages at 1; visible monitoring is parallel-safe, while LiveOutput=true is sequential debug display."
 }
 
 if ($ArtifactProfile -eq "full") {
@@ -186,7 +186,6 @@ if ([bool]$ParallelScenarios -and [bool]$LiveOutput -and $ScenarioList.Count -gt
     Write-Host "ParallelScenarios requested, but LiveOutput requires sequential display. Running sequential live mode." -ForegroundColor Yellow
 }
 
-$MasacMaxReplayBufferGib = if ($IsLocal8GbGpu) { 3.0 } else { 8 }
 $HappoHiddenSize = if ($IsLocal8GbGpu) { 256 } else { 384 }
 $Matd3BatchSize = if ($IsLocal8GbGpu) { 256 } else { 512 }
 $Matd3BufferSize = if ($IsLocal8GbGpu) { 4096 } else { 50000 }
@@ -195,7 +194,6 @@ $MaacBatchSize = if ($IsLocal8GbGpu) { 256 } else { 512 }
 $MaacBufferLength = if ($IsLocal8GbGpu) { 50000 } else { 200000 }
 $MaacHiddenSize = if ($IsLocal8GbGpu) { 256 } else { 384 }
 $MaacNumUpdates = if ($IsLocal8GbGpu) { 4 } else { 8 }
-$MasacPreloadBatchDevice = "auto"
 $CudaMemoryArgs = if ($null -ne $EffectiveCudaMemoryFraction) {
     @("--cuda-memory-fraction", "$EffectiveCudaMemoryFraction")
 }
@@ -229,33 +227,6 @@ foreach ($scenarioName in $ScenarioList) {
             "--gpu-profile", "$GpuProfile"
         ) + $CudaArgs + $CudaMemoryArgs + $ArtifactArgs + @(
             "--output-dir", (Join-Path $OutputRoot "happo")
-        )
-    }
-    $jobs += [ordered]@{
-        name = "masac"
-        scenario = $scenarioName
-        script = "CityLearn\scripts\train_citylearn_v3_masac.py"
-        args = @(
-            "--schema-path", $SchemaPath,
-            "--scenario", $scenarioName,
-            "--seed", "$Seed",
-            "--episode-time-steps", "$EpisodeTimeSteps",
-            "--episodes", "$Episodes",
-            "--action-bins", "3",
-            "--discrete-action-mode", "axis",
-            "--max-replay-buffer-gib", "$MasacMaxReplayBufferGib",
-            "--buffer-size", "2",
-            "--critic-batch-size", "1",
-            "--critic-train-steps", "1",
-            "--actor-sample-times", "2",
-            "--masac-preload-batch-device", "$MasacPreloadBatchDevice",
-            "--rnn-hidden-dim", "64",
-            "--qmix-hidden-dim", "32",
-            "--hyper-hidden-dim", "64",
-            "--live-progress-interval", "$LiveProgressInterval",
-            "--gpu-profile", "$GpuProfile"
-        ) + $CudaArgs + $CudaMemoryArgs + $ArtifactArgs + @(
-            "--output-dir", (Join-Path $OutputRoot "masac")
         )
     }
     $jobs += [ordered]@{
@@ -331,8 +302,8 @@ $manifest = [ordered]@{
         effective = [bool]$EffectiveParallelScenarios
         max_concurrent_scenario_jobs = $MaxConcurrentScenarioJobs
         max_concurrent_heavy_jobs = $MaxConcurrentHeavyJobs
-        heavy_algorithms = @("masac", "maac")
-        strategy = "Run the same algorithm across scenarios in parallel; cap MASAC/MAAC lower because replay buffers and attention updates are heavier."
+        heavy_algorithms = @("maac")
+        strategy = "Run the same algorithm across scenarios in parallel; cap MAAC lower because its replay buffer and attention updates are heavier."
         local_8gb_concurrency_adjusted = [bool]$Local8GbConcurrencyAdjusted
         local_8gb_concurrency_note = $Local8GbConcurrencyNote
         disabled_reason = if (-not [bool]$ParallelScenarios) { "not_requested" } elseif ([bool]$LiveOutput) { "live_output_requires_sequential_display" } elseif ($ScenarioList.Count -le 1) { "single_scenario" } else { $null }
@@ -368,13 +339,11 @@ $manifest = [ordered]@{
         cuda_device_order = $env:CUDA_DEVICE_ORDER
         pytorch_cuda_alloc_conf = $env:PYTORCH_CUDA_ALLOC_CONF
         live_progress_interval = $LiveProgressInterval
-        strategy = if ($IsLocal8GbGpu) { "8GB dedicated VRAM profile: up to 2 scenario jobs, MASAC/MAAC heavy stages capped at 1, capped per-process memory, smaller buffers." } else { "larger batches, grouped updates, reduced live-progress IO" }
+        strategy = if ($IsLocal8GbGpu) { "8GB dedicated VRAM profile: up to 2 scenario jobs, MAAC heavy stages capped at 1, capped per-process memory, smaller buffers." } else { "larger batches, grouped updates, reduced live-progress IO" }
         note = "Environment execution sequential for reproducible Dec-POMDP rollouts."
     }
     algorithm_resource_limits = [ordered]@{
         happo_hidden_size = $HappoHiddenSize
-        masac_max_replay_buffer_gib = $MasacMaxReplayBufferGib
-        masac_preload_batch_device = $MasacPreloadBatchDevice
         matd3_batch_size = $Matd3BatchSize
         matd3_buffer_size = $Matd3BufferSize
         matd3_hidden_size = $Matd3HiddenSize
@@ -661,9 +630,9 @@ function Invoke-ParallelScenarioStage {
 if ($EffectiveParallelScenarios) {
     Write-Host ""
     Write-Host "Running optimized parallel-scenario schedule. Use -LiveOutput for sequential rich display." -ForegroundColor Green
-    foreach ($algorithmName in @("happo", "masac", "matd3", "maac")) {
+    foreach ($algorithmName in @("happo", "matd3", "maac")) {
         $stageJobs = @($jobs | Where-Object { $_.name -eq $algorithmName })
-        $stageMaxConcurrent = if ($algorithmName -in @("masac", "maac")) {
+        $stageMaxConcurrent = if ($algorithmName -in @("maac")) {
             [Math]::Min($MaxConcurrentScenarioJobs, $MaxConcurrentHeavyJobs)
         }
         else {

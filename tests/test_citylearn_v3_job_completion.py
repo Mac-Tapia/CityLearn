@@ -61,11 +61,6 @@ def _touch_checkpoint(
         ckpt.mkdir(parents=True, exist_ok=True)
         (ckpt / "actor.pt").write_bytes(b"pt")
         return
-    if algo == "masac":
-        ckpt = run_dir / "checkpoints" / "models"
-        ckpt.mkdir(parents=True, exist_ok=True)
-        (ckpt / "100_rnn_net_params.pkl").write_bytes(b"pkl")
-        return
     if algo == "happo":
         ckpt = run_dir / "checkpoints" / "gym" / "run" / "happo" / "models"
         ckpt.mkdir(parents=True, exist_ok=True)

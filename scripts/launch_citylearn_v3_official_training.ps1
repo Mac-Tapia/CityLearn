@@ -8,11 +8,11 @@ param(
     [int]$TorchThreads = 12,
     [int]$LiveProgressInterval = 250,
     # -StartFromAlgorithm: skip all algorithm stages before this one.
-    # Valid values: happo (default, run all primary MADRL), masac, matd3, maac.
+    # Valid values: happo (default, run all primary MADRL), matd3, maac.
     # Use to resume after a partial failure without re-running completed algorithms.
-    [ValidateSet("happo", "masac", "matd3", "maac")]
+    [ValidateSet("happo", "matd3", "maac")]
     [string]$StartFromAlgorithm = "happo",
-    [ValidateSet("happo", "masac", "matd3", "maac")]
+    [ValidateSet("happo", "matd3", "maac")]
     [string]$EndAtAlgorithm = "maac",
     [ValidateSet("full", "efficient", "minimal")]
     [string]$ArtifactProfile = "efficient",
@@ -33,17 +33,6 @@ param(
     [switch]$AllowGpuOversubscription,
     [int]$HappoHiddenSize = 512,
     [int]$HappoLiveHeartbeatSeconds = 30,
-    [double]$MasacMaxReplayBufferGib = 8,
-    [int]$MasacBufferSize = 20,
-    [int]$MasacCriticBatchSize = 64,
-    [int]$MasacCriticTrainSteps = 1,
-    [int]$MasacActorSampleTimes = 5,
-    [int]$MasacRnnHiddenDim = 256,
-    [int]$MasacQmixHiddenDim = 128,
-    [int]$MasacHyperHiddenDim = 256,
-    [ValidateSet("auto", "cuda", "cpu")]
-    [string]$MasacPreloadBatchDevice = "auto",
-    [int]$MasacLiveHeartbeatSeconds = 30,
     [int]$Matd3BatchSize = 256,
     [int]$Matd3BufferSize = 4096,
     [int]$Matd3HiddenSize = 256,
@@ -140,21 +129,13 @@ if ($IsLocal8GbGpu -and -not $AllowGpuOversubscription) {
         $MaxConcurrentHeavyJobs = 1
         $Local8GbConcurrencyAdjusted = $true
     }
-    $Local8GbConcurrencyNote = "8GB VRAM profile allows up to 2 concurrent scenario jobs and keeps MASAC/MAAC heavy stages at 1; visible monitoring is parallel-safe, while LiveOutput=true is sequential debug display."
+    $Local8GbConcurrencyNote = "8GB VRAM profile allows up to 2 concurrent scenario jobs and keeps MAAC heavy stages at 1; visible monitoring is parallel-safe, while LiveOutput=true is sequential debug display."
 }
 
 if ($GpuProfile -eq "local4060_fast") {
     if (-not $PSBoundParameters.ContainsKey("TorchThreads")) { $TorchThreads = 8 }
     if (-not $PSBoundParameters.ContainsKey("LiveProgressInterval")) { $LiveProgressInterval = 1000 }
     if (-not $PSBoundParameters.ContainsKey("HappoHiddenSize")) { $HappoHiddenSize = 256 }
-    if (-not $PSBoundParameters.ContainsKey("MasacMaxReplayBufferGib")) { $MasacMaxReplayBufferGib = if ($IsLocal8GbGpu) { 3.0 } else { 8 } }
-    if (-not $PSBoundParameters.ContainsKey("MasacBufferSize")) { $MasacBufferSize = if ($IsLocal8GbGpu) { 2 } else { 20 } }
-    if (-not $PSBoundParameters.ContainsKey("MasacCriticBatchSize")) { $MasacCriticBatchSize = if ($IsLocal8GbGpu) { 1 } else { 64 } }
-    if (-not $PSBoundParameters.ContainsKey("MasacCriticTrainSteps")) { $MasacCriticTrainSteps = 1 }
-    if (-not $PSBoundParameters.ContainsKey("MasacActorSampleTimes")) { $MasacActorSampleTimes = if ($IsLocal8GbGpu) { 2 } else { 4 } }
-    if (-not $PSBoundParameters.ContainsKey("MasacRnnHiddenDim")) { $MasacRnnHiddenDim = if ($IsLocal8GbGpu) { 64 } else { 256 } }
-    if (-not $PSBoundParameters.ContainsKey("MasacQmixHiddenDim")) { $MasacQmixHiddenDim = if ($IsLocal8GbGpu) { 32 } else { 128 } }
-    if (-not $PSBoundParameters.ContainsKey("MasacHyperHiddenDim")) { $MasacHyperHiddenDim = if ($IsLocal8GbGpu) { 64 } else { 256 } }
     if (-not $PSBoundParameters.ContainsKey("Matd3BatchSize")) { $Matd3BatchSize = 256 }
     if (-not $PSBoundParameters.ContainsKey("Matd3BufferSize")) { $Matd3BufferSize = 4096 }
     if (-not $PSBoundParameters.ContainsKey("Matd3HiddenSize")) { $Matd3HiddenSize = 256 }
@@ -168,14 +149,6 @@ elseif ($GpuProfile -eq "local4060") {
     if (-not $PSBoundParameters.ContainsKey("TorchThreads")) { $TorchThreads = 12 }
     if (-not $PSBoundParameters.ContainsKey("LiveProgressInterval")) { $LiveProgressInterval = 500 }
     if (-not $PSBoundParameters.ContainsKey("HappoHiddenSize")) { $HappoHiddenSize = 512 }
-    if (-not $PSBoundParameters.ContainsKey("MasacMaxReplayBufferGib")) { $MasacMaxReplayBufferGib = if ($IsLocal8GbGpu) { 4 } else { 7 } }
-    if (-not $PSBoundParameters.ContainsKey("MasacBufferSize")) { $MasacBufferSize = 20 }
-    if (-not $PSBoundParameters.ContainsKey("MasacCriticBatchSize")) { $MasacCriticBatchSize = 64 }
-    if (-not $PSBoundParameters.ContainsKey("MasacCriticTrainSteps")) { $MasacCriticTrainSteps = 2 }
-    if (-not $PSBoundParameters.ContainsKey("MasacActorSampleTimes")) { $MasacActorSampleTimes = 8 }
-    if (-not $PSBoundParameters.ContainsKey("MasacRnnHiddenDim")) { $MasacRnnHiddenDim = 256 }
-    if (-not $PSBoundParameters.ContainsKey("MasacQmixHiddenDim")) { $MasacQmixHiddenDim = 128 }
-    if (-not $PSBoundParameters.ContainsKey("MasacHyperHiddenDim")) { $MasacHyperHiddenDim = 256 }
     if (-not $PSBoundParameters.ContainsKey("Matd3BatchSize")) { $Matd3BatchSize = 1024 }
     if (-not $PSBoundParameters.ContainsKey("Matd3BufferSize")) { $Matd3BufferSize = 8192 }
     if (-not $PSBoundParameters.ContainsKey("Matd3HiddenSize")) { $Matd3HiddenSize = 384 }
@@ -346,7 +319,7 @@ foreach ($scenarioName in $ScenarioList) {
     }
 }
 
-$PrimaryAlgorithmOrder = @("happo", "masac", "matd3", "maac")
+$PrimaryAlgorithmOrder = @("happo", "matd3", "maac")
 $AlgorithmOrder = @($PrimaryAlgorithmOrder)
 
 $StartAlgorithmIndex = $AlgorithmOrder.IndexOf($StartFromAlgorithm.ToLowerInvariant())
@@ -396,37 +369,6 @@ foreach ($scenarioName in $ScenarioList) {
             "--gpu-profile", "$GpuProfile"
         ) + $CudaArgs + $CudaMemoryArgs + $ArtifactArgs + @(
             "--output-dir", (Join-Path $OutputRoot "happo")
-        )
-    }
-    $jobs += [ordered]@{
-        name = "masac"
-        scenario = $scenarioName
-        script = "CityLearn\scripts\train_citylearn_v3_masac.py"
-        args = @(
-            "--scenario", $scenarioName,
-            "--schema-path", $SchemaPathForArgs,
-            "--seed", "$Seed",
-            "--episode-time-steps", "$EpisodeTimeSteps",
-            "--episodes", "$Episodes",
-            "--action-bins", "3",
-            "--discrete-action-mode", "axis",
-            "--max-replay-buffer-gib", "$MasacMaxReplayBufferGib",
-            "--buffer-size", "$MasacBufferSize",
-            "--critic-batch-size", "$MasacCriticBatchSize",
-            "--critic-train-steps", "$MasacCriticTrainSteps",
-            "--actor-sample-times", "$MasacActorSampleTimes",
-            "--masac-preload-batch-device", "$MasacPreloadBatchDevice",
-            "--grad-norm-clip", "1.0",
-            "--rnn-hidden-dim", "$MasacRnnHiddenDim",
-            "--qmix-hidden-dim", "$MasacQmixHiddenDim",
-            "--hyper-hidden-dim", "$MasacHyperHiddenDim",
-            "--gamma", "0.9999",
-            "--torch-threads", "$TorchThreads",
-            "--live-heartbeat-seconds", "$MasacLiveHeartbeatSeconds",
-            "--live-progress-interval", "$LiveProgressInterval",
-            "--gpu-profile", "$GpuProfile"
-        ) + $CudaArgs + $CudaMemoryArgs + $ArtifactArgs + @(
-            "--output-dir", (Join-Path $OutputRoot "masac")
         )
     }
     $jobs += [ordered]@{
@@ -510,8 +452,8 @@ $manifest = [ordered]@{
         effective = [bool]$EffectiveParallelScenarios
         max_concurrent_scenario_jobs = $MaxConcurrentScenarioJobs
         max_concurrent_heavy_jobs = $MaxConcurrentHeavyJobs
-        heavy_algorithms = @("masac", "maac")
-        strategy = "Run the same MADRL algorithm across scenarios concurrently, while keeping MASAC/MAAC limited for memory stability."
+        heavy_algorithms = @("maac")
+        strategy = "Run the same MADRL algorithm across scenarios concurrently, while keeping MAAC limited for memory stability."
         local_8gb_concurrency_adjusted = [bool]$Local8GbConcurrencyAdjusted
         local_8gb_concurrency_note = $Local8GbConcurrencyNote
         disabled_reason = if (-not [bool]$ParallelScenarios) { "not_requested" } elseif ([bool]$LiveOutput) { "live_output_requires_sequential_display" } elseif ($ScenarioList.Count -le 1) { "single_scenario" } else { $null }
@@ -542,16 +484,6 @@ $manifest = [ordered]@{
     algorithm_resource_limits = [ordered]@{
         happo_hidden_size = $HappoHiddenSize
         happo_live_heartbeat_seconds = $HappoLiveHeartbeatSeconds
-        masac_max_replay_buffer_gib = $MasacMaxReplayBufferGib
-        masac_buffer_size = $MasacBufferSize
-        masac_critic_batch_size = $MasacCriticBatchSize
-        masac_critic_train_steps = $MasacCriticTrainSteps
-        masac_actor_sample_times = $MasacActorSampleTimes
-        masac_preload_batch_device = $MasacPreloadBatchDevice
-        masac_rnn_hidden_dim = $MasacRnnHiddenDim
-        masac_qmix_hidden_dim = $MasacQmixHiddenDim
-        masac_hyper_hidden_dim = $MasacHyperHiddenDim
-        masac_live_heartbeat_seconds = $MasacLiveHeartbeatSeconds
         matd3_batch_size = $Matd3BatchSize
         matd3_buffer_size = $Matd3BufferSize
         matd3_hidden_size = $Matd3HiddenSize
@@ -943,7 +875,7 @@ if ($EffectiveParallelScenarios) {
             continue
         }
         $stageJobs = @($jobs | Where-Object { $_.name -eq $algorithmName })
-        $stageMaxConcurrent = if ($algorithmName -in @("masac", "maac")) {
+        $stageMaxConcurrent = if ($algorithmName -in @("maac")) {
             [Math]::Min($MaxConcurrentScenarioJobs, $MaxConcurrentHeavyJobs)
         }
         else {
@@ -1057,9 +989,6 @@ foreach ($job in $jobs) {
                 Write-Host ("  Dataset   : {0}" -f $DatasetName)
                 Write-Host ("  Algoritmo : {0,-8}  Escenario : {1,-4}  PID lanzador : {2}" -f $job.name.ToUpper(), $job.scenario, $process.Id)
                 Write-Host ("  Proceso   : PID activo {0}  CPU={1:N1}s  Worker={2}" -f $processSnapshot.ActivePid, $processSnapshot.ActiveCpu, $processSnapshot.HasWorker)
-                if ($job.name -eq "masac") {
-                    Write-Host "  Backend   : MASAC/MSAC externo con mezclador QMIX discreto; el job sigue siendo MASAC MADRL." -ForegroundColor DarkGray
-                }
                 Write-Host ("  OutputDir : {0}" -f $jobRecord.output_dir)
                 Write-Host ""
 
@@ -1164,7 +1093,7 @@ foreach ($job in $jobs) {
                         $progressColor = if ($progressAgeSeconds -gt [math]::Max(120, $LiveProgressInterval * 2)) { "Yellow" } else { "DarkGray" }
                         Write-Host ("  live_progress actualizado: {0}  (hace {1:N1} s)" -f $ts, $progressAgeSeconds) -ForegroundColor $progressColor
                         if ($progressAgeSeconds -gt [math]::Max(120, $LiveProgressInterval * 2)) {
-                            Write-Host "  Aviso: proceso activo sin pasos nuevos escritos; MASAC puede estar entrenando critic/actor entre episodios." -ForegroundColor Yellow
+                            Write-Host "  Aviso: proceso activo sin pasos nuevos escritos; el backend puede estar entrenando critic/actor entre episodios." -ForegroundColor Yellow
                         }
                     }
                     catch {

@@ -114,7 +114,7 @@ function Show-Status {
     # Live progress files
     Write-Host ""
     Write-Host "Progreso en vivo:" -ForegroundColor Cyan
-    $algos = @("happo", "masac", "matd3", "maac")
+    $algos = @("happo", "matd3", "maac")
     $scenarios = @("E1", "E2", "E3")
     foreach ($algo in $algos) {
         foreach ($sc in $scenarios) {
@@ -147,13 +147,13 @@ function Show-LogTails {
     }
 }
 
-Write-Host "Monitor CityLearn v3 Iquitos — $OutputRoot" -ForegroundColor Cyan
+Write-Host "Monitor CityLearn v3 Iquitos - $OutputRoot" -ForegroundColor Cyan
 Write-Host "Intervalo: ${IntervalSeconds}s  |  Ctrl+C para detener" -ForegroundColor DarkGray
 
 while ($true) {
     Clear-MonitorHost
     Write-Host "================================================================" -ForegroundColor Cyan
-    Write-Host "  CityLearn v3 MADRL Iquitos — $(Get-Date -Format 'yyyy-MM-dd HH:mm:ss')" -ForegroundColor Cyan
+    Write-Host "  CityLearn v3 MADRL Iquitos - $(Get-Date -Format 'yyyy-MM-dd HH:mm:ss')" -ForegroundColor Cyan
     Write-Host "================================================================" -ForegroundColor Cyan
 
     Show-Status

@@ -1,6 +1,6 @@
 """Rescue partial HAPPO checkpoints from an interrupted Colab MADRL run.
 
-Use before deleting a failed/incomplete output session (e.g. MASAC OOM) to keep
+Use before deleting a failed/incomplete output session (e.g. an OOM job) to keep
 HAPPO progress for archival or intra-job resume in a new OUTPUT_ROOT.
 
 Colab example (run in a notebook cell after stopping training):
@@ -275,7 +275,7 @@ def cmd_inject(args: argparse.Namespace, root: Path) -> int:
         "scenarios": records,
         "next_step": (
             "Launch colab_a100_official_launcher with --skip-completed on target_run. "
-            "HAPPO jobs resume from checkpoints/live_progress; MASAC restarts fresh."
+            "HAPPO jobs resume from checkpoints/live_progress; jobs without checkpoints restart fresh."
         ),
     }
     manifest_path = target_run / "happo_rescue_inject_manifest.json"

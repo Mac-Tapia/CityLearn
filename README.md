@@ -8,7 +8,7 @@ This fork includes a CityLearn v3 experimental layer for cooperative MADRL train
 The current thesis campaign (`factura_v21`, parent repository `configs/experiments/iquitos.yaml`) uses:
 
 * 14 Iquitos buildings with EVs, dataset `data/campaigns/iquitos_v6_trial14` of the parent repository (SPEC-016 D-V6-62: B01, B06 and B11 left the site; up to trial13 there were 17 buildings).
-* Three MADRL backends from their official sources: HAPPO, MATD3 and MAAC, trained in a single phase. MASAC is retired from the campaign (SPEC-015 D-M3-26); its backend and tests are kept to reproduce earlier campaigns.
+* Three MADRL backends from their official sources: HAPPO, MATD3 and MAAC, trained in a single phase. Other MADRL can join through `citylearn.v3.backend_contract.register_backend`. MASAC was retired (SPEC-015 D-M3-26) and is left as future work.
 
 **Python 3.9 is mandatory** for the MADRL stack (PyTorch 2.8.0+cu126, numpy 1.23.5, gymnasium 0.28.1). The Colab tutorial notebook (`examples_madrl_v3/madrl_citylearn_v3_tutorial.ipynb`) creates and validates a `.venv39-citylearn-v3` Python 3.9 environment automatically. Cell `0.verify` reports the Python 3.9 binary; all training cells invoke `PROJECT_PYTHON` which points to Python 3.9.
 

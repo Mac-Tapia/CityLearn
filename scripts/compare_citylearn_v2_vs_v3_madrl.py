@@ -40,7 +40,7 @@ def parse_args() -> argparse.Namespace:
         "--v3-algorithms",
         nargs="*",
         default=None,
-        help="Optional MADRL algorithms to include from v3 root (e.g. MATD3 MAAC MASAC).",
+        help="Optional MADRL algorithms to include from v3 root (e.g. HAPPO MATD3 MAAC).",
     )
     return parser.parse_args()
 

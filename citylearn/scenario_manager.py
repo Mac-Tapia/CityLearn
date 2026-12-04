@@ -401,26 +401,25 @@ class ScenarioManager:
 
 
 class ExperimentalDesign:
-    """Earlier 4 x 3 x 12 experimental design (historical, kept for older code and tests)
+    """Earlier algorithm x scenario x seed experimental design (kept for older code and tests)
 
     Design:
-    - 4 algorithms: HAPPO, MASAC, MATD3, MAAC
+    - 3 algorithms: HAPPO, MATD3, MAAC
     - 3 scenarios: E1 (flexibility), E2 (carbon), E3 (cost)
     - 12 random seeds
-    - Total: 4 × 3 × 12 = 144 experiments
+    - Total: 3 × 3 × 12 = 108 experiments
 
     This is not the current thesis design. The factura_v21 campaign (parent repository
-    configs/experiments/iquitos.yaml) trains 3 MADRL (HAPPO, MATD3, MAAC; MASAC retired,
-    SPEC-015 D-M3-26) and its stages, treatments and seeds come from that configuration
+    configs/experiments/iquitos.yaml) trains the 3 MADRL (HAPPO, MATD3, MAAC) and its stages, treatments and seeds come from that configuration
     and the parent campaign CLI, not from this class.
     """
     
-    N_ALGORITHMS = 4
+    N_ALGORITHMS = 3
     N_SCENARIOS = 3
     N_SEEDS = 12
     N_EXPERIMENTS = N_ALGORITHMS * N_SCENARIOS * N_SEEDS
     
-    ALGORITHMS = ["HAPPO", "MASAC", "MATD3", "MAAC"]
+    ALGORITHMS = ["HAPPO", "MATD3", "MAAC"]
     SCENARIOS = ["E1", "E2", "E3"]
     SEEDS = list(range(N_SEEDS))  # 0..11 (canonical, matches citylearn.v3.config)
     

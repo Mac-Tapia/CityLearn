@@ -21,10 +21,10 @@ from citylearn.v3.backends import citylearn_v3_backend_manifest
 def test_citylearn_v3_config_keeps_thesis_experiment_design():
     config = CityLearnV3ExperimentConfig()
 
-    assert config.algorithms == ("HAPPO", "MASAC", "MATD3", "MAAC")
+    assert config.algorithms == ("HAPPO", "MATD3", "MAAC")
     assert config.scenarios == ("E1", "E2", "E3")
     assert config.seeds == tuple(range(12))
-    assert config.experiment_count == 144  # 4 algorithms × 3 scenarios × 12 seeds
+    assert config.experiment_count == 108  # 3 algorithms × 3 scenarios × 12 seeds
     assert config.central_agent is False
     assert config.use_citylearn_v2_kpis is True
     assert config.expose_all_citylearn_v2_kpis is True
@@ -211,11 +211,20 @@ def test_citylearn_v3_backend_manifest_points_to_cloned_official_sources():
 
     assert manifest["simulator"] == "citylearn-v2"
     assert manifest["backends"]["HAPPO"]["available"] is True
-    assert manifest["backends"]["MASAC"]["available"] is True
+    assert "MASAC" not in manifest["backends"]
     assert manifest["backends"]["MATD3"]["available"] is True
     assert manifest["backends"]["MAAC"]["available"] is True
     assert manifest["backends"]["MARLLIB"]["available"] is True
     assert manifest["locked_commits"]["HAPPO"]["commit"] == "b1af98b0dbab72a2eee9d160751cd09aedbb8ce2"
+
+
+def test_v3_backend_registry_builds_in_the_three_thesis_madrl_and_stays_open():
+    from citylearn.v3 import backend_contract as contract
+
+    assert {"HAPPO", "MATD3", "MAAC"} <= set(contract._REGISTRY)
+    assert "MASAC" not in contract._REGISTRY
+    assert not hasattr(contract, "_step_smac")
+    assert callable(contract.register_backend)
 
 
 def test_citylearn_agents_do_not_export_local_madrl_implementations():

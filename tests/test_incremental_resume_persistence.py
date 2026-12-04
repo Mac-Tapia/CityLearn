@@ -259,11 +259,10 @@ def test_constructor_no_offset_when_zero(job_dir):
     [
         ("CityLearnOffPolicyVecEnv", "MATD3", {}),
         ("CityLearnMAACVecEnv", "MAAC", {"action_bins": 5, "discrete_action_mode": "axis"}),
-        ("CityLearnSMACDiscreteEnv", "MASAC", {"action_bins": 5, "discrete_action_mode": "axis"}),
     ],
 )
 def test_vec_env_wrappers_propagate_resume_offset(job_dir, env_cls_name, algorithm, extra):
-    """MATD3/MAAC/MASAC inject the resume offset via the same constructor path as HAPPO.
+    """MATD3/MAAC inject the resume offset via the same constructor path as HAPPO.
 
     Each single-process wrapper must forward resume_completed_episodes to the adapter so
     global_step advances and the run continues instead of restarting at ep1.

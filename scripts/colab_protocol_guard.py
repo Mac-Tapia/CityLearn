@@ -9,7 +9,8 @@ from datetime import datetime
 from pathlib import Path
 from typing import List, Optional, Sequence
 
-PROTOCOL_ID = "two_phase_happo_masac_v3"
+PROTOCOL_ID = "two_phase_happo_v4"
+EXECUTION_MODE = "two_phase_happo"
 COLAB_CODE_ROOT = "/content/MADRLCitytleranflexresdr"
 LEGACY_DRIVE_ROOT = "/content/drive/MyDrive/MADRL_CityLearn_v3/MADRLCitytleranflexresdr"
 
@@ -23,7 +24,7 @@ LEGACY_MARKERS = (
 LAUNCHER_REQUIRED = (
     "LAUNCHER_PROTOCOL_ID",
     PROTOCOL_ID,
-    "run_two_phase_happo_masac_jobs",
+    "run_two_phase_happo_jobs",
     "TWO_PHASE_ORDER",
     "TWO_PHASE_P1_HM",
     "TWO_PHASE_P2_HM",
@@ -32,7 +33,7 @@ LAUNCHER_REQUIRED = (
 MONITOR_REQUIRED = (
     "MONITOR_PROTOCOL_ID",
     PROTOCOL_ID,
-    "FOUR_PHASE_ORDER",
+    "THREE_ALGO_ORDER",
     "TWO_PHASE_P1",
     "TWO_PHASE_P2",
 )
@@ -147,7 +148,6 @@ def sniff_monitor_stdout(stdout: str) -> None:
     """Fail fast if monitor output looks like legacy 9+3 layout."""
     bad_phrases = (
         "FASE 1: HAPPO + MATD3",
-        "FASE 2: MASAC (3 jobs",
         "En espera de inicio: delay=600",
     )
     hits = [p for p in bad_phrases if p in stdout]
@@ -165,26 +165,26 @@ def sniff_monitor_stdout(stdout: str) -> None:
 
 
 def validate_parallelization_strategy(strategy: str, *, parallelization: Optional[dict] = None) -> None:
-    """Validate launcher manifest strategy for two_phase_happo_masac (incl. dynamic backfill)."""
+    """Validate launcher manifest strategy for two_phase_happo (incl. dynamic backfill)."""
 
     strategy = str(strategy or "")
     par = dict(parallelization or {})
     dynamic_backfill = bool(par.get("dynamic_backfill", True))
     if dynamic_backfill:
-        required = ("dynamic_backfill", "HAPPO+MASAC", "cap=6")
+        required = ("dynamic_backfill", "HAPPO x3", "cap=")
         missing = [token for token in required if token not in strategy]
         if missing:
             raise RuntimeError(
                 f"strategy dynamic_backfill invalida: faltan {missing} en {strategy!r}"
             )
     else:
-        required = ("Phase1=HAPPO+MASAC", "6 parallel")
+        required = ("Phase1=HAPPO x3", "Phase2=MATD3+MAAC x3")
         missing = [token for token in required if token not in strategy]
         if "no stagger" not in strategy.lower():
             missing.append("no stagger")
         if missing:
             raise RuntimeError(f"strategy secuencial invalida: faltan {missing} en {strategy!r}")
-    for algo in ("HAPPO", "MASAC", "MATD3", "MAAC"):
+    for algo in ("HAPPO", "MATD3", "MAAC"):
         if algo not in strategy.upper():
             raise RuntimeError(f"strategy sin algoritmo {algo}: {strategy!r}")
 
@@ -194,9 +194,9 @@ def validate_dry_run_status(status: dict) -> None:
 
     if status.get("status") != "dry_run":
         raise RuntimeError(f"status esperado dry_run, obtuvo {status.get('status')!r}")
-    if status.get("execution") != "two_phase_happo_masac":
+    if status.get("execution") != EXECUTION_MODE:
         raise RuntimeError(
-            f"execution={status.get('execution')!r} — falta --execution-mode two_phase_happo_masac"
+            f"execution={status.get('execution')!r} — falta --execution-mode {EXECUTION_MODE}"
         )
     par = dict(status.get("parallelization") or {})
     validate_parallelization_strategy(par.get("strategy", ""), parallelization=par)
@@ -206,8 +206,8 @@ def validate_dry_run_status(status: dict) -> None:
     if episodes < 1:
         raise RuntimeError(f"episodes debe ser >= 1, obtuvo {episodes}")
     jobs = list(status.get("jobs") or [])
-    if len(jobs) != 12:
-        raise RuntimeError(f"se esperaban 12 jobs, obtuvo {len(jobs)}")
+    if len(jobs) != 9:
+        raise RuntimeError(f"se esperaban 9 jobs (3 MADRL x 3 escenarios), obtuvo {len(jobs)}")
     if any(float(j.get("startup_delay_seconds") or 0) > 0 for j in jobs):
         raise RuntimeError("stagger detectado (startup_delay_seconds > 0) — layout legacy")
 

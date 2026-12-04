@@ -29,8 +29,8 @@ from pathlib import Path
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple, cast
 
 # Force a headless matplotlib backend for every MADRL training script. Some external
-# backends (e.g. external/MARL MASAC runner_msac.py) import matplotlib.pyplot at module
-# load and call plt.savefig() at the end of run(). Inside Colab's headless Popen
+# backends import matplotlib.pyplot at module load and call plt.savefig() at the end of
+# their run loop. Inside Colab's headless Popen
 # subprocesses an interactive backend raises and silently discards the whole
 # finalization (no checkpoint, no results.json). Setting Agg here — imported by all
 # train scripts before any backend — makes plotting safe for the entire pipeline.
@@ -976,7 +976,7 @@ def _live_progress_should_fsync(payload: Mapping[str, Any]) -> bool:
     if payload.get("backend_training_active"):
         return False
     status = str(payload.get("live_status") or "")
-    if status.startswith(("happo_backend", "masac_backend", "matd3_backend", "maac_backend")):
+    if status.startswith(("happo_backend", "matd3_backend", "maac_backend")):
         return False
 
     ep_step = int(payload.get("episode_step") or 0)
@@ -1573,7 +1573,7 @@ def _report_warnings(report_source: Mapping[str, Any], objectives: Mapping[str, 
 def citylearn_v3_training_report(candidate) -> Dict[str, Any]:
     """Return standardized CityLearn v2 KPI reporting for a launcher.
 
-    The report is intentionally shared by HAPPO, MASAC, MATD3 and MAAC so each
+    The report is intentionally shared by HAPPO, MATD3 and MAAC so each
     algorithm writes the same objective-axis KPIs. Project metrics are the
     three thesis axes: flexibility, CO2 emissions and costs.
     """
@@ -1763,7 +1763,7 @@ def _kpi_audited_results_prove_job_complete(
 ) -> bool:
     """True when a non-salvage ``results.json`` with audited KPIs proves ``target_episodes``.
 
-    Off-policy jobs (MASAC/MATD3/MAAC) often finish with a full KPI report while
+    Off-policy jobs (MATD3/MAAC) often finish with a full KPI report while
     checkpoint files are still flushing to Drive; skipping on audited results avoids
     restarting a completed job. Salvage/incomplete payloads still require artifacts.
     """
@@ -1917,9 +1917,9 @@ def _infer_rollout_threads(payload: Optional[Mapping[str, Any]]) -> int:
     return 1
 
 
-# HISTORICAL sizing (2026-12-03): the cap was derived for the retired Colab launcher, whose first phase ran
-# 3 HAPPO jobs next to the MASAC jobs. The current campaign CLI runs one phase [[HAPPO, MATD3, MAAC]]
-# (SPEC-015 D-M3-27); the HAPPO backend still applies the cap through clamp_happo_n_rollout_threads to its
+# HISTORICAL sizing (2026-12-03): the cap was derived for the retired Colab launcher; the formula keeps the
+# vCPU budget 3+3 measured in 2026-11 for a two-phase layout (3 HAPPO jobs next to 3 other jobs).
+# The current campaign CLI runs one phase [[HAPPO, MATD3, MAAC]] (SPEC-015 D-M3-27); the HAPPO backend still applies the cap through clamp_happo_n_rollout_threads to its
 # --n-rollout-threads (default 1, which configs/algorithms/native.yaml does not override).
 # CityLearn env.step is single-threaded and heavy; >4 SubprocVecEnv workers per job
 # rarely raise FPS and oversubscribe Colab when 3 HAPPO jobs run in parallel.
@@ -1927,7 +1927,7 @@ HAPPO_COLAB_ROLLOUT_THREADS_MAX = 4
 
 
 def recommend_happo_rollout_threads(*, usable_vcpus: int = 12) -> int:
-    """Rollout-thread cap per HAPPO job, sized for the retired launcher's 3-way parallel first phase (HAPPO+MASAC)."""
+    """Rollout-thread cap per HAPPO job (historical sizing of the retired Colab launcher, see the comment above)."""
     vcpus = max(1, int(usable_vcpus))
     best = 1
     for torch_t in (2, 1):
@@ -2036,7 +2036,7 @@ def infer_completed_episodes_from_timeseries_global_step(
     ``(E+1)*denom - 1``. Counting ``(max_gs + 1) // denom`` therefore yields ``E+1``
     exactly when that final step was logged, and ``E`` while the episode is still in
     progress. The old ``max_gs // denom`` under-counted finished runs by one and left
-    HAPPO/MASAC/MATD3 stuck at ``target-1`` (the 49/50 resume loop). HAPPO never writes
+    HAPPO/MATD3 stuck at ``target-1`` (the 49/50 resume loop). HAPPO never writes
     an ``all_done=True`` boundary row, so this step-budget rule (not the flag) is the
     reliable completion signal.
     """
@@ -2172,8 +2172,6 @@ def _checkpoint_exists_for_algorithm(output_dir: Path, algorithm: str) -> bool:
     checkpoints_dir = Path(output_dir) / CHECKPOINT_DIR_NAME
     if algo == "happo":
         return find_harl_actor_checkpoint_dir(checkpoints_dir) is not None
-    if algo == "masac":
-        return find_masac_checkpoint_bundle(checkpoints_dir / "models") is not None
     if algo in {"matd3", "maddpg"}:
         return find_offpolicy_model_dir(checkpoints_dir / "offpolicy_run") is not None
     if algo == "maac":
@@ -3061,32 +3059,6 @@ def find_offpolicy_model_dir(checkpoints_dir: Path) -> Optional[Path]:
     return models_dir if models_dir.is_dir() else None
 
 
-def find_masac_checkpoint_bundle(checkpoints_dir: Path) -> Optional[Dict[str, Path]]:
-    checkpoints_dir = Path(checkpoints_dir)
-    rnn_files = list(checkpoints_dir.rglob("*_rnn_net_params.pkl"))
-    if not rnn_files:
-        return None
-
-    def _step_key(path: Path) -> int:
-        stem = path.name.split("_", 1)[0]
-        try:
-            return int(stem)
-        except ValueError:
-            return -1
-
-    rnn_path = max(rnn_files, key=_step_key)
-    prefix = rnn_path.name.split("_", 1)[0] + "_"
-    parent = rnn_path.parent
-    qmix_path = parent / f"{prefix}qmix_net_params.pkl"
-    policy_path = parent / f"{prefix}policy_net_params.pkl"
-    if not qmix_path.is_file():
-        return None
-    bundle = {"rnn": rnn_path, "qmix": qmix_path}
-    if policy_path.is_file():
-        bundle["policy"] = policy_path
-    return bundle
-
-
 def find_maac_resume_checkpoint(checkpoints_dir: Path) -> Tuple[Optional[Path], int]:
     checkpoints_dir = Path(checkpoints_dir)
     numbered = []
@@ -3203,10 +3175,6 @@ def discover_job_resume_plan(
         model_dir = find_harl_actor_checkpoint_dir(checkpoints_dir)
     elif algo in {"matd3", "maddpg"}:
         model_dir = find_offpolicy_model_dir(checkpoints_dir / "offpolicy_run")
-    elif algo == "masac":
-        model_dir = None
-        if find_masac_checkpoint_bundle(checkpoints_dir / "models"):
-            model_dir = checkpoints_dir / "models"
     elif algo == "maac":
         maac_ckpt, maac_start = find_maac_resume_checkpoint(checkpoints_dir)
         completed = max(completed, maac_start)
@@ -3437,10 +3405,10 @@ def preview_job_launcher_decision(
     return result
 
 
-DEFAULT_REPORT_ALGORITHMS = ("happo", "masac", "matd3", "maac")
+DEFAULT_REPORT_ALGORITHMS = ("happo", "matd3", "maac")
 DEFAULT_REPORT_SCENARIOS = ("E1", "E2", "E3")
 
-CANONICAL_COLAB_SKIP_COMPLETED = 9
+CANONICAL_COLAB_SKIP_COMPLETED = 6
 CANONICAL_COLAB_SKIP_RESUMABLE = 3
 
 RESUMABLE_LAUNCHER_ACTIONS = frozenset({"resume", "happo_salvage_kpi"})
@@ -3455,9 +3423,6 @@ CANONICAL_COLAB_JOB_ACTIONS: Dict[tuple, str] = {
     ("happo", "E1"): "resume",
     ("happo", "E2"): "resume",
     ("happo", "E3"): "resume",
-    ("masac", "E1"): "skip",
-    ("masac", "E2"): "skip",
-    ("masac", "E3"): "skip",
     ("matd3", "E1"): "skip",
     ("matd3", "E2"): "skip",
     ("matd3", "E3"): "skip",
@@ -3474,7 +3439,7 @@ def validate_canonical_colab_skip_plan(
     expected_completed: int = CANONICAL_COLAB_SKIP_COMPLETED,
     expected_resumable: int = CANONICAL_COLAB_SKIP_RESUMABLE,
 ) -> Dict[str, Any]:
-    """Validate 9x SKIP (MASAC/MATD3/MAAC) + 3x HAPPO resume for canonical Colab relaunch."""
+    """Validate 6x SKIP (MATD3/MAAC) + 3x HAPPO resume for canonical Colab relaunch."""
     expected_actions = dict(expected_actions or CANONICAL_COLAB_JOB_ACTIONS)
     completed = int(report.get("completed") or 0)
     resumable = int(report.get("resumable") or 0)
@@ -3519,13 +3484,13 @@ def assert_canonical_colab_skip_plan(
     *,
     output_root: Optional[Path] = None,
 ) -> None:
-    """Raise when MyDrive plan is not ready for canonical 9 SKIP + 3 HAPPO resume."""
+    """Raise when MyDrive plan is not ready for canonical 6 SKIP + 3 HAPPO resume."""
     validation = validate_canonical_colab_skip_plan(report)
     if validation.get("ok"):
         print(
             "[OK] Plan canonico listo: "
             f"{validation['completed']} SKIP + {validation['resumable']} REANUDA "
-            "(MASAC/MATD3/MAAC omitidos; HAPPO 49/50)."
+            "(MATD3/MAAC omitidos; HAPPO 49/50)."
         )
         return
     lines = [
@@ -5337,7 +5302,10 @@ def _alloc_phase1_torch_rollout(
     *,
     max_rollout: int = 16,
 ) -> Tuple[int, int]:
-    """Mirror notebook 6.1: maximize HAPPO rollout threads within vCPU budget."""
+    """Mirror notebook 6.1: maximize HAPPO rollout threads within vCPU budget.
+
+    Same historical 3+3 vCPU budget as :func:`recommend_happo_rollout_threads` (kept unchanged).
+    """
     vcpus = max(1, int(usable_vcpus))
     best = (1, 1)
     for torch_t in (1, 2):
@@ -5374,7 +5342,7 @@ def colab_training_globals_defaults(
     episode_steps: int = 8760,
     seed: int = 0,
 ) -> Dict[str, Any]:
-    """Official two_phase_happo_masac notebook globals (cell 6.1) for cell 7.2 bootstrap."""
+    """Official two_phase_happo notebook globals (cell 6.1) for cell 7.2 bootstrap."""
     repo = Path(repo)
     output_root = Path(output_root)
     usable_vcpus = _detect_usable_vcpus()
@@ -5382,7 +5350,6 @@ def colab_training_globals_defaults(
     vram_gib = _detect_vram_gib()
     p2_torch = max(1, usable_vcpus // 6)
     six_job_cuda_frac = 0.14 if vram_gib <= 85 else 0.15
-    six_job_masac_cuda_frac = 0.16 if vram_gib <= 85 else 0.22
     try:
         import psutil
 
@@ -5390,7 +5357,7 @@ def colab_training_globals_defaults(
     except Exception:
         ram_gib = 177.0
     ram_budget_jobs = max(6, int((ram_gib * 0.90) // 18))
-    phase1_vram = 3 * six_job_cuda_frac * vram_gib + 3 * six_job_masac_cuda_frac * vram_gib
+    phase1_vram = 3 * six_job_cuda_frac * vram_gib
     extra_p2 = max(
         0,
         int((0.92 * vram_gib - phase1_vram) // max(six_job_cuda_frac * vram_gib, 1e-6)),
@@ -5427,12 +5394,8 @@ def colab_training_globals_defaults(
         "LIVE_PROGRESS_INT": 300,
         "LIVE_HEARTBEAT_SEC": 120,
         "EST_MIN_PER_EPISODE": 12,
-        "EST_MIN_BY_ALGO": {"happo": 11, "masac": 15, "matd3": 12, "maac": 8},
+        "EST_MIN_BY_ALGO": {"happo": 11, "matd3": 12, "maac": 8},
         "SIX_JOB_CUDA_FRAC": six_job_cuda_frac,
-        "SIX_JOB_MASAC_CUDA_FRAC": six_job_masac_cuda_frac,
-        "SIX_JOB_MASAC_BUF": 4,
-        "SIX_JOB_MASAC_GIB": 8.0,
-        "SIX_JOB_MASAC_BATCH": 1,
         "SIX_JOB_MATD3_BUF": 4096,
         "SIX_JOB_MATD3_BATCH": 256,
         "SIX_JOB_MATD3_HIDDEN": 256,
@@ -5452,8 +5415,8 @@ def colab_training_globals_defaults(
         "GPU_PROFILE": "aws",
         "CUDA_MEMORY_FRACTION": 0.92,
         "SCENARIOS": ["E1", "E2", "E3"],
-        "ALGORITHMS": ["happo", "masac", "matd3", "maac"],
-        "EXECUTION_MODE": "two_phase_happo_masac",
+        "ALGORITHMS": ["happo", "matd3", "maac"],
+        "EXECUTION_MODE": "two_phase_happo",
         "DYNAMIC_BACKFILL": True,
         "LIVE_PROGRESS_STALE_SEC": 600,
         "_created_new_run": False,
@@ -5513,24 +5476,6 @@ def colab_official_launcher_argv(cfg: Mapping[str, Any]) -> List[str]:
         "10",
         "--happo-critic-epoch",
         "10",
-        "--masac-critic-batch-size",
-        str(cfg.get("SIX_JOB_MASAC_BATCH", 1)),
-        "--masac-buffer-size",
-        str(cfg.get("SIX_JOB_MASAC_BUF", 4)),
-        "--masac-max-replay-buffer-gib",
-        str(cfg.get("SIX_JOB_MASAC_GIB", 8.0)),
-        "--masac-rnn-hidden-dim",
-        "64",
-        "--masac-qmix-hidden-dim",
-        "32",
-        "--masac-hyper-hidden-dim",
-        "64",
-        "--masac-preload-batch-device",
-        "auto",
-        "--masac-actor-sample-times",
-        "1",
-        "--masac-critic-train-steps",
-        "1",
         "--matd3-batch-size",
         str(cfg.get("SIX_JOB_MATD3_BATCH", 256)),
         "--matd3-buffer-size",
@@ -5550,7 +5495,7 @@ def colab_official_launcher_argv(cfg: Mapping[str, Any]) -> List[str]:
         "--maac-num-updates",
         str(cfg.get("SIX_JOB_MAAC_UPDATES", 12)),
         "--execution-mode",
-        "two_phase_happo_masac",
+        "two_phase_happo",
         "--two-phase-torch-threads",
         str(cfg.get("TORCH_THREADS", 2)),
         "--two-phase-p1-torch-threads",
@@ -5559,14 +5504,6 @@ def colab_official_launcher_argv(cfg: Mapping[str, Any]) -> List[str]:
         str(cfg.get("TWO_PHASE_P2_TORCH", 2)),
         "--six-job-cuda-fraction",
         str(cfg.get("SIX_JOB_CUDA_FRAC", 0.15)),
-        "--six-job-masac-cuda-fraction",
-        str(cfg.get("SIX_JOB_MASAC_CUDA_FRAC", 0.22)),
-        "--six-job-masac-buffer-size",
-        str(cfg.get("SIX_JOB_MASAC_BUF", 4)),
-        "--six-job-masac-max-replay-gib",
-        str(cfg.get("SIX_JOB_MASAC_GIB", 8.0)),
-        "--six-job-masac-critic-batch-size",
-        str(cfg.get("SIX_JOB_MASAC_BATCH", 1)),
     ]
     max_concurrent = int(cfg.get("MAX_CONCURRENT_JOBS") or 0)
     if max_concurrent > 0:
@@ -5732,22 +5669,6 @@ def write_job_resume_manifest(output_dir: Path, plan: Mapping[str, Any]) -> Path
     payload["updated_at"] = datetime.now(timezone.utc).isoformat()
     path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
     return path
-
-
-def load_masac_checkpoint_bundle(learner, bundle: Mapping[str, Path], *, use_cuda: bool) -> None:
-    import torch
-
-    map_location = "cuda:0" if use_cuda else "cpu"
-    learner.eval_rnn.load_state_dict(torch.load(str(bundle["rnn"]), map_location=map_location))
-    learner.eval_rnn_2.load_state_dict(torch.load(str(bundle["rnn"]), map_location=map_location))
-    learner.eval_qmix_net.load_state_dict(torch.load(str(bundle["qmix"]), map_location=map_location))
-    learner.eval_qmix_net_2.load_state_dict(torch.load(str(bundle["qmix"]), map_location=map_location))
-    if bundle.get("policy") is not None:
-        learner.agent.policy.load_state_dict(torch.load(str(bundle["policy"]), map_location=map_location))
-    learner.target_rnn.load_state_dict(learner.eval_rnn.state_dict())
-    learner.target_rnn_2.load_state_dict(learner.eval_rnn.state_dict())
-    learner.target_qmix_net.load_state_dict(learner.eval_qmix_net.state_dict())
-    learner.target_qmix_net_2.load_state_dict(learner.eval_qmix_net.state_dict())
 
 
 def _episode_summaries(timeseries_rows: Sequence[Mapping[str, Any]]) -> List[Dict[str, Any]]:
@@ -7568,7 +7489,7 @@ def build_discrete_action_table(
         "note": (
             "Axis mode avoids the cartesian explosion from MultiDiscrete-style "
             "joint actuator combinations while preserving a single Discrete "
-            "action id required by the external MASAC/MAAC backends."
+            "action id required by discrete external backends (MAAC)."
         )
         if canonical_mode == "axis"
         else "",
@@ -7797,8 +7718,8 @@ class CityLearnV3BackendAdapter:
         self.action_bins = int(action_bins)
         self.discrete_action_mode = str(discrete_action_mode or "axis").strip().lower()
         # SPEC-015 D-M3-7/D-M3-10: one grid of levels per equipment for every MADRL backend (factura_v21: HAPPO,
-        # MATD3, MAAC; MASAC kept for earlier campaigns, D-M3-26). ``grid`` discrete mode for MAAC and MASAC (one
-        # level per equipment), ``action_grid`` rounding for HAPPO and MATD3.
+        # MATD3, MAAC). ``grid`` discrete mode for MAAC (one level per equipment), ``action_grid`` rounding for
+        # HAPPO and MATD3.
         self.action_grid_round = bool(action_grid)
         if action_grid:
             from citylearn.v3.action_grid import LEVELS as _GRID_LEVELS
@@ -7975,7 +7896,7 @@ class CityLearnV3BackendAdapter:
         _install_ev_sim_fast_patch(self._cached_core_env)
         # Resume offset applied INSIDE the constructor so it also runs in HAPPO's
         # SubprocVecEnv worker processes (where the live_progress/CSV-writing adapter
-        # actually lives). Single-process backends (MASAC/MATD3/MAAC) can also use it.
+        # actually lives). Single-process backends (MATD3/MAAC) can also use it.
         if int(resume_completed_episodes or 0) > 0:
             self.preload_resume_artifacts(
                 int(resume_completed_episodes),
@@ -8993,62 +8914,6 @@ class CityLearnHARLEnv:
         )
 
     def close(self) -> None:
-        self.adapter.close()
-
-
-class CityLearnSMACDiscreteEnv:
-    """SMAC-like discrete adapter for the MASAC/mSAC repository."""
-
-    def __init__(self, **kwargs):
-        self.adapter = CityLearnV3BackendAdapter(**kwargs)
-        self.n_agents = self.adapter.n_agents
-        self.n_actions = self.adapter.n_discrete_actions
-        self.obs_shape = self.adapter.max_observation_dim
-        self.state_shape = self.adapter.state_dim
-        self.episode_limit = self.adapter.episode_time_steps
-        self._last_obs = self.adapter.reset()
-
-    def reset(self):
-        self._last_obs = self.adapter.reset()
-        return self._last_obs
-
-    def get_obs(self):
-        return self._last_obs
-
-    def get_state(self):
-        return self.adapter.ctde_state()
-
-    def get_avail_agent_actions(self, agent_id: int):
-        # D03: the native MASAC agent sets unavailable actions to -inf, so it never selects an
-        # action that moves equipment its building does not have.
-        agent = self.adapter.agents[int(agent_id)]
-        return self.adapter.discrete_action_mask_by_agent[agent].copy()
-
-    def get_env_info(self):
-        info = {
-            "n_actions": self.n_actions,
-            "n_agents": self.n_agents,
-            "state_shape": self.state_shape,
-            "obs_shape": self.obs_shape,
-            "episode_limit": self.episode_limit,
-        }
-        if self.adapter.discrete_action_mode == "grid":   # D-M3-9: (K, L) of the multi-discrete head
-            from citylearn.v3.action_grid import LEVELS
-            info["action_branches"] = (self.adapter.action_grid.max_branches, LEVELS)
-        return info
-
-    def step(self, actions):
-        observations, rewards, dones, infos = self.adapter.step_discrete(actions)
-        self._last_obs = self.adapter.padded_observations(observations)
-        reward = float(np.mean([rewards[agent] for agent in self.adapter.agents]))
-        terminated = bool(all(dones.values())) if dones else False
-        info = {"battle_won": False, "citylearn_infos": infos}
-        return reward, terminated, info
-
-    def save_replay(self):
-        return None
-
-    def close(self):
         self.adapter.close()
 
 

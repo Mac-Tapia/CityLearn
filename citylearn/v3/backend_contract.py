@@ -8,8 +8,8 @@ What the layer guarantees to any MADRL backend:
 - rewards per agent, or aggregated for a team, from the v3 reward.
 
 A backend declares its action interface ('continuous' or 'discrete_masked'), its reward kind ('per_agent'
-or 'team'), whether it uses the global state, and the import path of its adapter. HAPPO, MASAC, MATD3 and
-MAAC are built in with their native adapters (CityLearn/scripts/citylearn_v3_training_common.py); a new
+or 'team'), whether it uses the global state, and the import path of its adapter. HAPPO, MATD3 and MAAC
+(the 3 MADRL of the thesis) are built in with their native adapters (CityLearn/scripts/citylearn_v3_training_common.py); a new
 backend calls ``register_backend`` and needs no edit of the layer.
 """
 
@@ -164,12 +164,6 @@ def _step_offpolicy(env, rng):
     return float(np.sum(out[1]))
 
 
-def _step_smac(env, rng):
-    env.reset()
-    actions = [int(rng.choice(np.flatnonzero(env.get_avail_agent_actions(i)))) for i in range(env.n_agents)]
-    return float(env.step(actions)[0])
-
-
 def _step_maac(env, rng):
     env.reset()
     out = env.step([[np.eye(s.n)[int(rng.integers(s.n))] for s in env.action_space]])
@@ -229,8 +223,6 @@ _DISCRETE = {"action_bins": 3, "discrete_action_mode": "axis"}
 for _spec in (
     MADRLBackend("HAPPO", "continuous", "per_agent", True, f"{_COMMON}:CityLearnHARLEnv",
                  source="external/HARL (Zhong et al.)", adapter_step=_step_harl),
-    MADRLBackend("MASAC", "discrete_masked", "team", True, f"{_COMMON}:CityLearnSMACDiscreteEnv",
-                 source="external/MARL", adapter_kwargs=_DISCRETE, adapter_step=_step_smac),
     MADRLBackend("MATD3", "continuous", "per_agent", True, f"{_COMMON}:CityLearnOffPolicyVecEnv",
                  source="external/off-policy", adapter_step=_step_offpolicy),
     MADRLBackend("MAAC", "discrete_masked", "per_agent", True, f"{_COMMON}:CityLearnMAACVecEnv",

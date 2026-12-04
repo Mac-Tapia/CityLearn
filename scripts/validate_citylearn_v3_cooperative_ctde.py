@@ -1,8 +1,6 @@
 """Validate the CityLearn v3 MADRL cooperative CTDE contract.
 
-The library keeps the four v3 backends (HAPPO, MASAC, MATD3, MAAC), so this validator covers all four. The
-thesis campaign factura_v21 trains only HAPPO, MATD3 and MAAC (SPEC-015 D-M3-26); the MASAC backend stays
-to reproduce earlier campaigns."""
+Covers the 3 MADRL built into the v3 layer (HAPPO, MATD3, MAAC), the ones the thesis campaign trains."""
 
 from __future__ import annotations
 
@@ -16,7 +14,7 @@ import numpy as np
 from citylearn.v3 import describe_environment, make_citylearn_v3_project_env
 
 
-ALGORITHMS = ["HAPPO", "MASAC", "MATD3", "MAAC"]
+ALGORITHMS = ["HAPPO", "MATD3", "MAAC"]
 SCENARIOS = ["E1", "E2", "E3"]
 
 

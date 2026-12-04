@@ -9,8 +9,8 @@ older dotted paths and checkpoints keep resolving. Base CityLearn rewards
 (MARL, SolarPenaltyReward, ...) stay in ``citylearn.reward_function``.
 
 Current profile: thesis_indicators_v8 (SPEC-015 D-M3-25, 2026-12-03), shared by
-the 3 MADRL of factura_v21 (HAPPO, MATD3, MAAC; MASAC is retired from the
-campaign, D-M3-26, and keeps its profile to reproduce earlier campaigns). One
+the 3 MADRL of factura_v21 (HAPPO, MATD3, MAAC) and by the generic MADRL
+profile that any other backend registered in the v3 layer receives. One
 dense term per thesis indicator, grouped in three axes (flexibility, CO2, cost)
 with subweights in thirds. Every term and every axis is divided by its mean
 magnitude in the uncontrolled run of the loaded split (``set_baseline_series``):
@@ -192,7 +192,7 @@ _CITYLEARN_V3_BASE_PROFILE = {
     "reward_scale": 1.00,
     # Within-axis shares of the flexibility term (sum 1).
     # Subweights inside each axis (sum 1, identical for every MADRL profile and E1/E2/E3: the 3 MADRL of
-    # factura_v21 and MASAC, kept for earlier campaigns); the
+    # factura_v21 and the generic MADRL profile); the
     # thesis gives no beta values, so defined terms share the axis equally and
     # pending_owner terms carry 0 until the owner fixes their formula or parameter.
     "flex_subweights": {"daily_peak": 1.0 / 3.0, "ramp": 1.0 / 3.0, "load_factor": 1.0 / 3.0, "dso_excess": 0.0},
@@ -231,7 +231,7 @@ CITYLEARN_V3_MADRL_REWARD_PROFILES = {
             else f"generic_citylearn_v3_madrl_{CITYLEARN_V3_REWARD_PROFILE_VERSION}"
         ),
     )
-    for algorithm in ("HAPPO", "MASAC", "MATD3", "MAAC", "MADRL")
+    for algorithm in ("HAPPO", "MATD3", "MAAC", "MADRL")
 }
 _REMOVED_PROFILE_KEYS = {"team_reward_ratio"}
 

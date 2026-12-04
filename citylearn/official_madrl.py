@@ -64,20 +64,6 @@ OFFICIAL_MADRL_SOURCES: Mapping[str, OfficialMADRLSource] = {
             "with heterogeneous policies and sequential agent updates."
         ),
     ),
-    "MASAC": OfficialMADRLSource(
-        algorithm="MASAC",
-        role="paper_official_repository",
-        paper_title="Decomposed Soft Actor-Critic Method for Cooperative Multi-Agent Reinforcement Learning",
-        paper_url="https://arxiv.org/abs/2104.06655",
-        repository_url="https://github.com/puyuan1996/MARL",
-        backend_package=None,
-        import_name=None,
-        notes=(
-            "The mSAC/MASAC paper points to this repository for its own "
-            "implementation. XuanCe is a maintained modern alternative, but "
-            "thesis-grade source parity should start from the paper repository."
-        ),
-    ),
     "MATD3": OfficialMADRLSource(
         algorithm="MATD3",
         role="paper_official_repository",

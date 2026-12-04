@@ -228,7 +228,7 @@ function Get-AlgorithmPlanState {
 
     $startFrom = [string]$Status.start_from_algorithm
     if (-not [string]::IsNullOrWhiteSpace($startFrom)) {
-        $order = @("happo", "masac", "matd3", "maac")
+        $order = @("happo", "matd3", "maac")
         $algorithmIdx = $order.IndexOf($Algorithm.ToLowerInvariant())
         $startIdx = $order.IndexOf($startFrom.ToLowerInvariant())
         if ($algorithmIdx -ge 0 -and $startIdx -ge 0 -and $algorithmIdx -lt $startIdx) {
@@ -253,7 +253,7 @@ function Show-Status {
 
     Write-Host ""
     Write-Host "Plan completo por eje y MADRL" -ForegroundColor Cyan
-    $algorithms = @("happo", "masac", "matd3", "maac")
+    $algorithms = @("happo", "matd3", "maac")
     $scenarios = @()
     if ($status.scenarios) {
         $scenarios = @($status.scenarios)
@@ -639,7 +639,7 @@ while ($true) {
                     $ageColor = if ($progressAgeSeconds -gt [math]::Max(120, [int]$statusNow.live_progress_interval * 2)) { "Yellow" } else { "DarkGray" }
                     Write-Host ("  live_progress: hace {0:N1} s" -f $progressAgeSeconds) -ForegroundColor $ageColor
                     if ($progressAgeSeconds -gt [math]::Max(120, [int]$statusNow.live_progress_interval * 2)) {
-                        Write-Host "  Aviso: hay proceso activo, pero no hay pasos nuevos escritos; MASAC puede estar actualizando redes entre episodios." -ForegroundColor Yellow
+                        Write-Host "  Aviso: hay proceso activo, pero no hay pasos nuevos escritos; el backend puede estar actualizando redes entre episodios." -ForegroundColor Yellow
                     }
                 }
             }

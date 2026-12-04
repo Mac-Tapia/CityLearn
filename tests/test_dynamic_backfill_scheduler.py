@@ -1,10 +1,10 @@
 """Validate the two-phase dynamic-backfill scheduling rule.
 
-Rule under test (`_run_backfill_schedule`):
-  * Phase 1 = HAPPO + MASAC start first; phase 2 = MATD3 + MAAC.
+Rule under test (`_run_backfill_schedule`), 3 MADRL (owner, 2026-12-03):
+  * Phase 1 = HAPPO x3 starts first; phase 2 = MATD3 + MAAC.
   * Phase 2 NEVER starts before a phase-1 job completes.
-  * Each phase-1 completion admits exactly ONE phase-2 job (one-for-one),
-    lightest-first (MAAC before MATD3), as soon as a slot frees.
+  * HAPPO/S completion makes MAAC/S and MATD3/S eligible; eligible jobs are admitted
+    lightest-first (MAAC before MATD3) while concurrency slots are free.
   * Works dynamically/flexibly regardless of completion order and on full resume
     (all phase-1 jobs skipped/instant).
 """
@@ -26,9 +26,6 @@ def _jobs():
         {"name": "happo", "scenario": "E1"},
         {"name": "happo", "scenario": "E2"},
         {"name": "happo", "scenario": "E3"},
-        {"name": "masac", "scenario": "E1"},
-        {"name": "masac", "scenario": "E2"},
-        {"name": "masac", "scenario": "E3"},
     ]
     phase2 = [
         {"name": "matd3", "scenario": "E1"},
@@ -78,51 +75,62 @@ class _Recorder:
         return pool.submit(_work)
 
 
-def test_phase2_never_before_phase1_and_one_for_one():
+def _wait_started(rec, count, prefix=None, tries=300):
+    for _ in range(tries):
+        with rec.lock:
+            started = [s for s in rec.start_order if prefix is None or s.startswith(prefix)]
+        if len(started) >= count:
+            return started
+        time.sleep(0.01)
+    with rec.lock:
+        return [s for s in rec.start_order if prefix is None or s.startswith(prefix)]
+
+
+def test_phase2_never_before_phase1_and_scenario_paired():
     phase1, phase2 = _jobs()
     rec = _Recorder(instant=False)
+    failures = []
 
-    # Release phase-1 jobs one at a time, asserting phase-2 admission is one-for-one.
     def _driver():
-        # Wait until all 6 phase-1 jobs have started (cap=6) and NO phase-2 yet.
-        for _ in range(200):
+        try:
+            # Cap 4: the 3 HAPPO jobs start, NO phase-2 job before a HAPPO completes.
+            started = _wait_started(rec, 3)
+            time.sleep(0.05)
             with rec.lock:
                 started = list(rec.start_order)
-            if len(started) >= 6:
-                break
-            time.sleep(0.01)
-        with rec.lock:
-            started = list(rec.start_order)
-        assert all(s.startswith(("happo", "masac")) for s in started[:6]), started
-        assert len(started) == 6, f"phase-2 prefilled before any phase-1 done: {started}"
+            assert sorted(started) == ["happo/E1", "happo/E2", "happo/E3"], started
 
-        # Release phase-1 completions one by one; each opens exactly one phase-2 (lightest).
-        expected_phase2 = ["maac/E1", "maac/E2", "maac/E3", "matd3/E1", "matd3/E2", "matd3/E3"]
-        for i, p1 in enumerate(["happo/E1", "happo/E2", "happo/E3", "masac/E1", "masac/E2", "masac/E3"]):
-            rec.gate(p1).set()
-            # wait for the i-th phase-2 admission
-            for _ in range(300):
-                with rec.lock:
-                    p2_started = [s for s in rec.start_order if s.startswith(("maac", "matd3"))]
-                if len(p2_started) >= i + 1:
-                    break
-                time.sleep(0.01)
+            # HAPPO/E1 done -> its pair (MAAC/E1, MATD3/E1) is eligible; 2 free slots -> both start,
+            # lightest first, and nothing from E2/E3 yet.
+            rec.gate("happo/E1").set()
+            p2 = _wait_started(rec, 2, ("maac", "matd3"))
+            assert p2 == ["maac/E1", "matd3/E1"], p2
+
+            # HAPPO/E2 done -> one slot frees -> MAAC/E2 (lightest) only.
+            rec.gate("happo/E2").set()
+            p2 = _wait_started(rec, 3, ("maac", "matd3"))
+            time.sleep(0.05)
             with rec.lock:
-                p2_started = [s for s in rec.start_order if s.startswith(("maac", "matd3"))]
-            assert p2_started == expected_phase2[: i + 1], (i, p2_started)
-        # Release all phase-2 to let the pool drain.
-        for p2 in expected_phase2:
-            rec.gate(p2).set()
+                p2 = [s for s in rec.start_order if s.startswith(("maac", "matd3"))]
+            assert p2 == ["maac/E1", "matd3/E1", "maac/E2"], p2
+
+            for key in ("happo/E3", "maac/E1", "matd3/E1", "maac/E2", "matd3/E2", "maac/E3", "matd3/E3"):
+                rec.gate(key).set()
+        except AssertionError as error:  # surfaced in the main thread
+            failures.append(error)
+            for job in phase1 + phase2:
+                rec.gate(f"{job['name']}/{job['scenario']}").set()
 
     t = threading.Thread(target=_driver, daemon=True)
     t.start()
     rc = launcher._run_backfill_schedule(
-        phase1_jobs=phase1, phase2_jobs=phase2, max_workers=6, submit_fn=rec.submit
+        phase1_jobs=phase1, phase2_jobs=phase2, max_workers=4, submit_fn=rec.submit
     )
     t.join(timeout=15)
+    assert not failures, failures
     assert rc == 0
-    assert rec.max_concurrent <= 6
-    # All 12 jobs ran exactly once.
+    assert rec.max_concurrent <= 4
+    # All 9 jobs ran exactly once.
     assert sorted(rec.start_order) == sorted(
         f"{j['name']}/{j['scenario']}" for j in (phase1 + phase2)
     )
@@ -137,7 +145,7 @@ def test_full_resume_phase1_all_instant_admits_all_phase2():
         phase1_jobs=phase1, phase2_jobs=phase2, max_workers=6, submit_fn=rec.submit
     )
     assert rc == 0
-    assert len(rec.start_order) == 12
+    assert len(rec.start_order) == 9
     assert sorted(rec.start_order) == sorted(
         f"{j['name']}/{j['scenario']}" for j in (phase1 + phase2)
     )
@@ -159,3 +167,13 @@ def test_lightest_first_ordering():
     assert names == [
         "maac/E1", "maac/E2", "maac/E3", "matd3/E1", "matd3/E2", "matd3/E3",
     ]
+
+
+def test_launcher_declares_only_the_three_thesis_madrl():
+    assert launcher.ALGORITHMS == ("happo", "matd3", "maac")
+    assert launcher.TWO_PHASE_P1_HM == ("happo",)
+    assert launcher.TWO_PHASE_P2_HM == ("matd3", "maac")
+    assert set(launcher.EST_MIN_PER_EPISODE_BY_ALGO) == {"happo", "matd3", "maac"}
+    args = launcher.parse_args([])
+    assert args.execution_mode == launcher.EXECUTION_MODE
+    assert not any("masac" in name for name in vars(args))

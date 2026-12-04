@@ -381,5 +381,5 @@ def test_resolve_output_dir_uses_simple_madrl_scenario_layout(tmp_path):
     assert out == tmp_path / "HAPPO" / "E2"
     assert (out / "data").mkdir(exist_ok=True) or True
 
-    run = resolve_job_run_dir(tmp_path, "masac", "E3", 0)
-    assert run == tmp_path / "MASAC" / "E3"
+    run = resolve_job_run_dir(tmp_path, "maac", "E3", 0)
+    assert run == tmp_path / "MAAC" / "E3"

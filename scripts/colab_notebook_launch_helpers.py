@@ -2,7 +2,7 @@
 
 On Colab reconnect: run **only** cell 7.2. Bootstrap runs git hard sync (1.2),
 Drive mount (1.5), OUTPUT_ROOT discovery (2.1), training config (6.1/7.0), and
-skip/resume plan — then launches two_phase_happo_masac with --skip-completed.
+skip/resume plan — then launches two_phase_happo with --skip-completed.
 """
 
 from __future__ import annotations
@@ -221,8 +221,7 @@ def colab_a100_training_config(
         ram_gib = 177.0
 
     happo_frac = 0.14 if vram <= 85 else 0.15
-    masac_frac = 0.16 if vram <= 85 else 0.22
-    phase1_vram = 3 * happo_frac * vram + 3 * masac_frac * vram
+    phase1_vram = 3 * happo_frac * vram
     extra_p2 = max(0, int((0.92 * vram - phase1_vram) // max(happo_frac * vram, 1e-6)))
     ram_budget = max(6, int((ram_gib * 0.90) // 18))
     vram_budget = 6 + extra_p2
@@ -259,12 +258,8 @@ def colab_a100_training_config(
         "LIVE_PROGRESS_INT": 300,
         "LIVE_HEARTBEAT_SEC": 120,
         "EST_MIN_PER_EPISODE": 12,
-        "EST_MIN_BY_ALGO": {"happo": 11, "masac": 15, "matd3": 12, "maac": 8},
+        "EST_MIN_BY_ALGO": {"happo": 11, "matd3": 12, "maac": 8},
         "SIX_JOB_CUDA_FRAC": happo_frac,
-        "SIX_JOB_MASAC_CUDA_FRAC": masac_frac,
-        "SIX_JOB_MASAC_BUF": 4,
-        "SIX_JOB_MASAC_GIB": 8.0,
-        "SIX_JOB_MASAC_BATCH": 1,
         "SIX_JOB_MATD3_BUF": 4096,
         "SIX_JOB_MATD3_BATCH": 256,
         "SIX_JOB_MATD3_HIDDEN": 256,
@@ -280,10 +275,10 @@ def colab_a100_training_config(
         "TRACE_DETAIL": "compact",
         "GPU_PROFILE": "aws",
         "CUDA_MEMORY_FRACTION": 0.92,
-        "EXECUTION_MODE": "two_phase_happo_masac",
+        "EXECUTION_MODE": "two_phase_happo",
         "DYNAMIC_BACKFILL": True,
         "SCENARIOS": ["E1", "E2", "E3"],
-        "ALGORITHMS": ["happo", "masac", "matd3", "maac"],
+        "ALGORITHMS": ["happo", "matd3", "maac"],
         "QUICK_TEST": False,
         "_created_new_run": False,
     }
@@ -345,24 +340,6 @@ def build_official_launcher_argv(config: Mapping[str, object]) -> List[str]:
         "10",
         "--happo-critic-epoch",
         "10",
-        "--masac-critic-batch-size",
-        str(config["SIX_JOB_MASAC_BATCH"]),
-        "--masac-buffer-size",
-        str(config["SIX_JOB_MASAC_BUF"]),
-        "--masac-max-replay-buffer-gib",
-        str(config["SIX_JOB_MASAC_GIB"]),
-        "--masac-rnn-hidden-dim",
-        "64",
-        "--masac-qmix-hidden-dim",
-        "32",
-        "--masac-hyper-hidden-dim",
-        "64",
-        "--masac-preload-batch-device",
-        "auto",
-        "--masac-actor-sample-times",
-        "1",
-        "--masac-critic-train-steps",
-        "1",
         "--matd3-batch-size",
         str(config["SIX_JOB_MATD3_BATCH"]),
         "--matd3-buffer-size",
@@ -382,7 +359,7 @@ def build_official_launcher_argv(config: Mapping[str, object]) -> List[str]:
         "--maac-num-updates",
         str(config["SIX_JOB_MAAC_UPDATES"]),
         "--execution-mode",
-        "two_phase_happo_masac",
+        "two_phase_happo",
         "--two-phase-torch-threads",
         str(config["TORCH_THREADS"]),
         "--two-phase-p1-torch-threads",
@@ -391,14 +368,6 @@ def build_official_launcher_argv(config: Mapping[str, object]) -> List[str]:
         str(config["TWO_PHASE_P2_TORCH"]),
         "--six-job-cuda-fraction",
         str(config["SIX_JOB_CUDA_FRAC"]),
-        "--six-job-masac-cuda-fraction",
-        str(config["SIX_JOB_MASAC_CUDA_FRAC"]),
-        "--six-job-masac-buffer-size",
-        str(config["SIX_JOB_MASAC_BUF"]),
-        "--six-job-masac-max-replay-gib",
-        str(config["SIX_JOB_MASAC_GIB"]),
-        "--six-job-masac-critic-batch-size",
-        str(config["SIX_JOB_MASAC_BATCH"]),
     ]
     max_jobs = int(config.get("MAX_CONCURRENT_JOBS") or 0)
     if max_jobs > 0:
@@ -417,15 +386,15 @@ def verify_two_phase_protocol(config: Mapping[str, object]) -> None:
     launcher_src = launcher.read_text(encoding="utf-8")
     monitor_src = monitor.read_text(encoding="utf-8")
     required = (
-        "run_two_phase_happo_masac_jobs",
+        "run_two_phase_happo_jobs",
         "TWO_PHASE_P1_HM",
         "LAUNCHER_PROTOCOL_ID",
-        "two_phase_happo_masac_v3",
+        "two_phase_happo_v4",
     )
     missing = [s for s in required if s not in launcher_src]
     if missing:
         raise RuntimeError(f"Launcher sin protocolo two_phase: faltan {missing}. git pull + celda 1.2.")
-    if "two_phase_happo_masac_v3" not in monitor_src:
+    if "two_phase_happo_v4" not in monitor_src:
         raise RuntimeError("Monitor desactualizado. git pull + celda 1.2.")
     print("[protocol] verify_two_phase_protocol PASSED (bootstrap 7.2)")
 

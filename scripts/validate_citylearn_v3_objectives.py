@@ -1,8 +1,6 @@
 """Validate CityLearn v3 MADRL objective coverage and baseline comparisons.
 
-The library keeps the four v3 backends (HAPPO, MASAC, MATD3, MAAC), so this validator covers all four. The
-thesis campaign factura_v21 trains only HAPPO, MATD3 and MAAC (SPEC-015 D-M3-26); the MASAC backend stays
-to reproduce earlier campaigns."""
+Covers the 3 MADRL built into the v3 layer (HAPPO, MATD3, MAAC), the ones the thesis campaign trains."""
 
 from __future__ import annotations
 
@@ -21,7 +19,6 @@ from citylearn_v3_training_common import (
 
 ALGORITHM_LAUNCHERS = {
     "HAPPO": "train_citylearn_v3_happo.py",
-    "MASAC": "train_citylearn_v3_masac.py",
     "MATD3": "train_citylearn_v3_matd3.py",
     "MAAC": "train_citylearn_v3_maac.py",
 }
@@ -31,10 +28,6 @@ CTDE_CONTRACT = {
     "HAPPO": {
         "training": "centralized critic/value input via CityLearnHARLEnv.share_observation_space",
         "execution": "per-building local observation and per-building action",
-    },
-    "MASAC": {
-        "training": "SMAC-style global state via CityLearnSMACDiscreteEnv.get_state",
-        "execution": "per-building local observation and discrete action mapped to CityLearn actions",
     },
     "MATD3": {
         "training": "centralized critic input from concatenated joint observations/actions",

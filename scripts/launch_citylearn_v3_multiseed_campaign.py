@@ -1,15 +1,15 @@
 #!/usr/bin/env python
-"""Launch the canonical CityLearn v3 MADRL multi-seed campaign (4 x 3 x 12).
+"""Launch the canonical CityLearn v3 MADRL multi-seed campaign (3 x 3 x 12).
 
 Design (matches ``citylearn.v3.config`` / Cap. 6):
-  algorithms = HAPPO, MASAC, MATD3, MAAC
+  algorithms = HAPPO, MATD3, MAAC
   scenarios  = E1, E2, E3
   seeds      = 0..11  (N_SEEDS=12)
   episodes   = 50
 
 Each seed invokes ``colab_a100_official_launcher.py`` with ``--seed N`` and
 ``--skip-completed`` so interrupted campaigns resume safely. Layout uses the
-existing ``job_run_dir_for_launcher`` convention (seed 0 → ``E1``; seed k>0 →
+existing ``job_run_dir_for_launcher`` convention (seed 0 -> ``E1``; seed k>0 ->
 ``E1_sk``).
 
 Usage (repo root):
@@ -33,7 +33,7 @@ from typing import Any, Dict, List, Optional, Sequence
 
 REPO = Path(__file__).resolve().parents[2]
 LAUNCHER = REPO / "CityLearn" / "scripts" / "colab_a100_official_launcher.py"
-ALGORITHMS = ("HAPPO", "MASAC", "MATD3", "MAAC")
+ALGORITHMS = ("HAPPO", "MATD3", "MAAC")
 SCENARIOS = ("E1", "E2", "E3")
 N_SEEDS_DEFAULT = 12
 
@@ -135,7 +135,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         default=None,
         help="Comma list or ranges (e.g. 0,1,2 or 0-11). Default: 0..n_seeds-1.",
     )
-    parser.add_argument("--algorithms", default="HAPPO,MASAC,MATD3,MAAC")
+    parser.add_argument("--algorithms", default="HAPPO,MATD3,MAAC")
     parser.add_argument("--scenarios", default="E1,E2,E3")
     parser.add_argument("--episodes", type=int, default=50)
     parser.add_argument("--schema-path", default=None)
@@ -185,7 +185,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         "scenarios": scenarios,
         "episodes": int(args.episodes),
         "expected_jobs": len(plan),
-        "formula": "4 algorithms x 3 scenarios x N seeds",
+        "formula": "3 algorithms x 3 scenarios x N seeds",
         "output_root": str(output_root),
         "layout_note": "seed 0 -> ALGO/E*; seed k>0 -> ALGO/E*_sk (normalize_scenario_dir)",
         "mode": "execute" if args.execute and not args.dry_run else "dry_run",

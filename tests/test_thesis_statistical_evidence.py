@@ -35,7 +35,6 @@ def test_statistical_scores_cover_all_madrl_algorithms_not_happo_only():
     rows = []
     values = {
         "HAPPO": [90.0, 95.0, 92.0],
-        "MASAC": [110.0, 105.0, 102.0],
         "MATD3": [130.0, 120.0, 115.0],
         "MAAC": [80.0, 70.0, 60.0],
     }
@@ -49,7 +48,7 @@ def test_statistical_scores_cover_all_madrl_algorithms_not_happo_only():
     omnibus = statistical_omnibus_rows(score_rows)
     assert {row["scope"] for row in omnibus} == {"OE3", "ALL"}
     oe3 = next(row for row in omnibus if row["scope"] == "OE3")
-    assert oe3["n_algorithms"] == 4
+    assert oe3["n_algorithms"] == 3
     assert oe3["best_algorithm_by_median_gain"] == "MAAC"
     assert oe3["kruskal_h_statistic"] is not None
     assert oe3["brown_forsythe_w_statistic"] is not None

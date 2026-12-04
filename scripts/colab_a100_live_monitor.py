@@ -13,15 +13,16 @@ from pathlib import Path
 from typing import Dict, Iterable, List, Mapping, Optional, Sequence
 
 
-ALGORITHMS = ("happo", "masac", "matd3", "maac")
-MONITOR_PROTOCOL_ID = "two_phase_happo_masac_v3"
-TWO_PHASE_P1 = frozenset({"happo", "masac"})
+ALGORITHMS = ("happo", "matd3", "maac")
+MONITOR_PROTOCOL_ID = "two_phase_happo_v4"
+EXECUTION_MODE = "two_phase_happo"
+TWO_PHASE_P1 = frozenset({"happo"})
 TWO_PHASE_P2 = frozenset({"matd3", "maac"})
-FOUR_PHASE_ORDER = ("happo", "masac", "matd3", "maac")
+THREE_ALGO_ORDER = ("happo", "matd3", "maac")
+TOTAL_JOBS = len(ALGORITHMS) * 3
 EST_MIN_PER_EPISODE_DEFAULT = 11.0
 EST_MIN_PER_EPISODE_BY_ALGO = {
     "happo": 14.6,  # prior FPS=10 -> 8760/10/60 ~ 14.6 min/ep
-    "masac": 15.0,
     "matd3": 12.2,  # prior FPS=12 -> 8760/12/60 ~ 12.2 min/ep
     "maac": 12.2,   # prior FPS=12 -> 8760/12/60 ~ 12.2 min/ep
 }
@@ -413,8 +414,8 @@ def estimate_backfill_eta_minutes(
 
 
 def infer_two_phase(status: Mapping[str, object]) -> Optional[int]:
-    """1=HAPPO+MASAC block, 2=MATD3+MAAC block, 0=done."""
-    if execution_mode(status) != "two_phase_happo_masac":
+    """1=HAPPO block, 2=MATD3+MAAC block, 0=done."""
+    if execution_mode(status) != EXECUTION_MODE:
         return None
     jobs = list(status.get("jobs", []))
     if not jobs:
@@ -429,15 +430,15 @@ def infer_two_phase(status: Mapping[str, object]) -> Optional[int]:
 
 
 def infer_four_phase_subphase(status: Mapping[str, object]) -> Optional[int]:
-    """Legacy four-subphase view for backward-compatible manifests."""
-    if execution_mode(status) != "two_phase_happo_masac":
+    """Legacy per-algorithm subphase view (1=HAPPO, 2=MATD3, 3=MAAC) for backward-compatible manifests."""
+    if execution_mode(status) != EXECUTION_MODE:
         return None
     jobs = list(status.get("jobs", []))
     if not jobs:
         return None
     strategy = str(dict(status.get("parallelization") or {}).get("strategy") or "").lower()
     if "four_subphases" in strategy:
-        for idx, algo in enumerate(FOUR_PHASE_ORDER, 1):
+        for idx, algo in enumerate(THREE_ALGO_ORDER, 1):
             algo_jobs = [j for j in jobs if str(j.get("name")) == algo]
             if algo_jobs and any(not _job_is_done(j) for j in algo_jobs):
                 return idx
@@ -448,12 +449,12 @@ def infer_four_phase_subphase(status: Mapping[str, object]) -> Optional[int]:
     if phase == 0:
         return 0
     if phase == 1:
-        for idx, algo in enumerate(FOUR_PHASE_ORDER[:2], 1):
+        for idx, algo in enumerate(THREE_ALGO_ORDER[:1], 1):
             algo_jobs = [j for j in jobs if str(j.get("name")) == algo]
             if algo_jobs and any(not _job_is_done(j) for j in algo_jobs):
                 return idx
         return 1
-    for idx, algo in enumerate(FOUR_PHASE_ORDER[2:], 3):
+    for idx, algo in enumerate(THREE_ALGO_ORDER[1:], 2):
         algo_jobs = [j for j in jobs if str(j.get("name")) == algo]
         if algo_jobs and any(not _job_is_done(j) for j in algo_jobs):
             return idx
@@ -666,7 +667,7 @@ def print_parallelization(status: Mapping[str, object], root: Path) -> None:
     strategy = str(par.get("strategy") or "")
     if strategy:
         print(f"  strategy       : {strategy}")
-    if exec_mode == "two_phase_happo_masac":
+    if exec_mode == EXECUTION_MODE:
         backfill = dynamic_backfill_enabled(status)
         if backfill:
             p1_done = sum(1 for j in jobs if str(j.get("name")) in TWO_PHASE_P1 and _job_is_done(j))
@@ -677,14 +678,14 @@ def print_parallelization(status: Mapping[str, object], root: Path) -> None:
             )
             running_total = sum(1 for j in jobs if _job_is_running(j))
             if phase == 0:
-                print("  modo           : backfill dinámico — completado (12/12)")
+                print(f"  modo           : backfill dinámico — completado ({TOTAL_JOBS}/{TOTAL_JOBS})")
             else:
                 print(
-                    f"  modo           : backfill dinámico (cap 6) — fase1 HAPPO+MASAC {p1_done}/6 ok | "
+                    f"  modo           : backfill dinámico (cap 6) — fase1 HAPPO {p1_done}/3 ok | "
                     f"fase2 MATD3+MAAC {p2_run} activos | {running_total} activos total"
                 )
             eta_total_min = estimate_backfill_eta_minutes(status, root, est_min_per_episode=est_min_ep)
-            print(f"  jobs total     : {done}/12 completados")
+            print(f"  jobs total     : {done}/{TOTAL_JOBS} completados")
             print(
                 f"  est. tiempo    : prior ~{est_min_ep:.0f} min/ep | "
                 f"~{est_total_h:.0f} h (límite superior secuencial)"
@@ -697,18 +698,18 @@ def print_parallelization(status: Mapping[str, object], root: Path) -> None:
         if phase == 0:
             phase_label = "Completado (2 fases)"
         elif phase == 1:
-            phase_label = "Fase 1/2 — HAPPO+MASAC×3 (6 paralelos, sin stagger)"
+            phase_label = "Fase 1/2 — HAPPO×3 (3 paralelos, sin stagger)"
         elif phase == 2:
             phase_label = "Fase 2/2 — MATD3+MAAC×3 (6 paralelos, sin stagger)"
         else:
-            phase_label = "two_phase_happo_masac (fase por determinar)"
+            phase_label = f"{EXECUTION_MODE} (fase por determinar)"
         print(f"  fase           : {phase_label}")
         if phase in (1, 2):
             algos = _phase_algos(phase)
             phase_jobs = [j for j in jobs if str(j.get("name")) in algos]
             phase_running = sum(1 for j in phase_jobs if _job_is_running(j))
             phase_done = sum(1 for j in phase_jobs if _job_is_done(j))
-            print(f"  jobs fase      : {phase_running} activos | {phase_done}/6 completados")
+            print(f"  jobs fase      : {phase_running} activos | {phase_done}/{len(phase_jobs)} completados")
             active = [f"{j['name'].upper()}/{j['scenario']} [activo]" for j in phase_jobs if _job_is_running(j)]
             if active:
                 print(f"  activos        : {', '.join(active)}")
@@ -720,10 +721,10 @@ def print_parallelization(status: Mapping[str, object], root: Path) -> None:
                 ]
                 if queued:
                     print(f"  en cola fase 2 : {', '.join(queued[:6])}")
-        print(f"  jobs total     : {done}/12 completados")
+        print(f"  jobs total     : {done}/{TOTAL_JOBS} completados")
         print(
             f"  est. tiempo    : prior ~{est_min_ep:.0f} min/ep/fase | "
-            f"~{est_total_h:.0f} h total manifest (2 fases × 6 paralelos)"
+            f"~{est_total_h:.0f} h total manifest (2 fases)"
         )
         eta_phase_min = estimate_phase_eta_minutes(status, root, est_min_per_episode=est_min_ep)
         eta_total_min = estimate_run_eta_minutes(status, root, est_min_per_episode=est_min_ep)
@@ -737,7 +738,7 @@ def print_parallelization(status: Mapping[str, object], root: Path) -> None:
         running = sum(1 for j in jobs if _job_is_running(j))
         print(f"  jobs activos   : {running}")
         if "stagger" in strategy.lower() or any(float(j.get("startup_delay_seconds") or 0) > 0 for j in jobs):
-            print("  ATENCION       : stagger detectado — re-ejecuta celdas 1.2, 6.1, 7.0, 7.1 con two_phase_happo_masac")
+            print("  ATENCION       : stagger detectado — re-ejecuta celdas 1.2, 6.1, 7.0, 7.1 con " + EXECUTION_MODE)
 
 
 def print_skip_resume_plan(status: Mapping[str, object], output_root: Path) -> None:
@@ -878,7 +879,7 @@ def print_progress(status: Mapping[str, object], root: Path) -> None:
     episodes = int(status.get("episodes") or 0)
 
     phase = infer_two_phase(status)
-    phase_label = {1: "Fase 1/2 (HAPPO+MASAC)", 2: "Fase 2/2 (MATD3+MAAC)"}.get(phase, "two_phase")
+    phase_label = {1: "Fase 1/2 (HAPPO)", 2: "Fase 2/2 (MATD3+MAAC)"}.get(phase, "two_phase")
     print("")
     print("=" * 76)
     print(f"PROGRESO INDIVIDUAL POR MADRL - {phase_label} | {len(jobs)} corridas activas")
@@ -1093,11 +1094,11 @@ def render_once(output_root: Path, log_tail: int) -> None:
         pass
 
     exec_mode = execution_mode(status)
-    if exec_mode != "two_phase_happo_masac":
+    if exec_mode != EXECUTION_MODE:
         print("")
         print("!" * 72)
-        print("  *** WARNING: execution_mode != two_phase_happo_masac ***")
-        print(f"  Detectado: {exec_mode!r}  |  Esperado: 'two_phase_happo_masac'")
+        print(f"  *** WARNING: execution_mode != {EXECUTION_MODE} ***")
+        print(f"  Detectado: {exec_mode!r}  |  Esperado: {EXECUTION_MODE!r}")
         print("  Colab puede estar usando scripts ANTIGUOS (layout 9+3 con stagger).")
         print("  Deten el entrenamiento y re-ejecuta celdas 1.2 -> 1.5 -> 2.1 -> 6.1 -> 7.0 -> 7.1.")
         print("!" * 72)

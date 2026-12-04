@@ -98,7 +98,7 @@ def main() -> int:
     artifact_dirs = ensure_artifact_layout(output_dir)
     training_output_root = (
         output_dir.parent.parent
-        if output_dir.parent.name.lower() in {"happo", "masac", "matd3", "maac", "maddpg"}
+        if output_dir.parent.name.lower() in {"happo", "matd3", "maac", "maddpg"}
         else output_dir.parent
     )
     configured_num_env_steps = max(

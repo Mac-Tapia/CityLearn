@@ -233,11 +233,12 @@ def test_citylearn_v2_kpi_extractor_uses_exact_v2_names():
 
 
 def test_official_madrl_sources_are_registered_without_local_invention():
-    status = official_backend_status(["HAPPO", "MASAC", "MATD3", "MAAC", "MARLLIB"])
+    status = official_backend_status(["HAPPO", "MATD3", "MAAC", "MARLLIB"])
 
-    assert set(status) == {"HAPPO", "MASAC", "MATD3", "MAAC", "MARLLIB"}
+    assert set(status) == {"HAPPO", "MATD3", "MAAC", "MARLLIB"}
+    # The thesis has exactly 3 MADRL (owner, 2026-12-03); MASAC was retired (SPEC-015 D-M3-26).
+    assert "MASAC" not in OFFICIAL_MADRL_SOURCES
     assert OFFICIAL_MADRL_SOURCES["HAPPO"].repository_url == "https://github.com/PKU-MARL/HARL"
-    assert OFFICIAL_MADRL_SOURCES["MASAC"].repository_url == "https://github.com/puyuan1996/MARL"
     assert OFFICIAL_MADRL_SOURCES["MATD3"].repository_url == "https://github.com/JohannesAck/MATD3implementation"
     assert OFFICIAL_MADRL_SOURCES["MAAC"].repository_url == "https://github.com/shariqiqbal2810/MAAC"
     assert status["MARLLIB"]["backend_package"] == "marllib"

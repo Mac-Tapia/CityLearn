@@ -42,8 +42,6 @@ changing CityLearn v2 internals.
 ## Official Sources
 
 - HAPPO: `external/HARL`
-- MASAC/mSAC: `external/MARL` (retired from the `factura_v21` campaign,
-  SPEC-015 D-M3-26; kept to reproduce earlier campaigns)
 - MATD3: `external/MATD3implementation`
 - MAAC: `external/MAAC`
 - MARLlib framework: `external/MARLlib`
@@ -87,9 +85,10 @@ env = make_citylearn_v3_env(
 )
 ```
 
-The library's built-in project default (the earlier 17-building Iquitos
-dataset under `CityLearn/data/datasets/` and four backends) is kept only so
-older code and tests keep resolving; it is retired as a thesis input.
+The library's built-in default schema (the earlier 17-building Iquitos
+dataset under `CityLearn/data/datasets/`) is kept only so older code and tests
+keep resolving; it is retired as a thesis input. The default algorithms are the
+3 MADRL of the thesis (HAPPO, MATD3, MAAC).
 
 ## Thesis Environment (factura_v21, 2026-12-03)
 
@@ -101,8 +100,8 @@ CLI (`python -m uc3m.application.training.cli`, configured by
   parent repository
 - Agents: 14 real Iquitos buildings (B02-B05, B07-B10, B12-B17); B01, B06 and
   B11 left the site (SPEC-016 D-V6-62). Up to trial13 there were 17 buildings.
-- MADRL: HAPPO, MATD3 and MAAC in a single phase; MASAC is retired from the
-  campaign (SPEC-015 D-M3-26) and its backend is kept for earlier campaigns
+- MADRL: HAPPO, MATD3 and MAAC in a single phase (MASAC was retired,
+  SPEC-015 D-M3-26, and is left as future work)
 - EV: charger loadpoints embedded in the building spaces; pickup (camioneta)
   loadpoints are bidirectional (V2L/V2B) and motorcycle/mototaxi EVs remain
   charge-only. The charger inventory is the one of the dataset build manifest.
@@ -311,7 +310,7 @@ The readiness check verifies:
 - CTDE global state and local decentralized observations/actions are exposed.
 - Full CityLearn v2 KPI tables are available.
 - MARLlib imports and registers `citylearn_v3`.
-- HAPPO, MASAC and MAAC official sources import in Python 3.9.
+- HAPPO and MAAC official sources import in Python 3.9.
 - MATD3 PyTorch imports through the `marlbenchmark/off-policy` backend.
 - MATD3 legacy TensorFlow 1.x source is present as reference only; active
   training uses the PyTorch off-policy backend.
@@ -343,8 +342,7 @@ directory is prepended to `PATH`, and `PYTHONPATH` is set to the project root
 plus `CityLearn/`. Each manifest records the resolved `python.exe`,
 `virtual_env` and `pythonpath` under `active_project_environment`.
 
-MAAC (and MASAC, kept for earlier campaigns) use the official
-discrete-action backends, while CityLearn buildings expose multi-dimensional
+MAAC uses the official discrete-action backend, while CityLearn buildings expose multi-dimensional
 continuous control actions. In the current campaign every backend shares the
 common action grid of `citylearn.v3.action_grid` (SPEC-015 D-M3-7, D-M3-9 and
 D-M3-10): 5 levels per equipment; MAAC chooses one level per equipment

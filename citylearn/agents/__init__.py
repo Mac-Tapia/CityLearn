@@ -17,8 +17,6 @@ QLearning = TabularQLearning
 _MADRL_NAMES = {
     'HAPPO',
     'HAPPOController',
-    'MASAC',
-    'MASACController',
     'MATD3',
     'MATD3Controller',
     'MAAC',
