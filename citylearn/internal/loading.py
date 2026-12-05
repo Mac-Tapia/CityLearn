@@ -566,8 +566,14 @@ class CityLearnLoadingService:
         tariff = {**export_tariff.from_schema(schema.get('export_tariff')),
                   **{k: v for k, v in export_tariff.from_schema(building_schema.get('export_tariff')).items()
                      if v is not None}}
+        declared = building_schema.get('export_tariff') or schema.get('export_tariff') or {}
+        if declared.get('mode') == 'series' and export_pricing is None:
+            # Independent audit 2026-12-05 (D-V6-69): a declared series never falls back to the purchase price.
+            raise ValueError(
+                f"export_tariff declares mode 'series' (column {declared.get('column', 'electricity_export_pricing')})"
+                f" but {building_schema['pricing']} has no electricity_export_pricing column (SPEC-016 D-V6-69)")
         if export_pricing is not None:
-            source = (building_schema.get('export_tariff') or schema.get('export_tariff') or {}).get('series_source')
+            source = declared.get('series_source')
             export_tariff.configure(building, series=export_pricing,
                                     source=source or tariff.get('source') or
                                     f"pricing column electricity_export_pricing of {building_schema['pricing']}")
