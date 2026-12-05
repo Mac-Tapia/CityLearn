@@ -1,4 +1,4 @@
-"""Audit 2026-12-05: the CSV cache of the v3 launchers must not keep a caller's in-place change.
+"""Audit 2026-12-05 (SPEC-015 D-M3-48): the CSV cache of the v3 launchers must not keep a caller's in-place change.
 
 loading.py popped ``electricity_export_pricing`` from the frame pd.read_csv returned; the cache had stored that same
 frame, so its pickle lost the export tariff and a resumed process (iquitos_v6_trial15) settled exports at the

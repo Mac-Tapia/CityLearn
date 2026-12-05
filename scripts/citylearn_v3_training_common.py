@@ -7548,7 +7548,7 @@ def _csv_read_cache(schema_path: Optional[str]):
             return mem_cache[fp].copy()
         df = original_read_csv(filepath_or_buffer, *args, **kwargs)
         if fp:
-            # Audit 2026-12-05: the cache keeps its own copy. Storing the returned frame let a caller's in-place change
+            # Audit 2026-12-05 (SPEC-015 D-M3-48): the cache keeps its own copy. Storing the returned frame let a caller's in-place change
             # (loading.py popped electricity_export_pricing) reach the pickle, so a resumed process loaded other data.
             mem_cache[fp] = df.copy()
         return df
