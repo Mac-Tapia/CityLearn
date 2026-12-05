@@ -243,6 +243,11 @@ class CityLearnRuntimeService:
         Environment.next_time_step(env)
 
         if not reached_terminal_transition:
+            # SPEC-016 D-V6-90: the online queue releases the vehicles that are full (or leave) and writes the
+            # rows t and t + 1 of the sockets before the runtime reads them for the trip and the connection.
+            queue = getattr(env, '_online_ev_queue', None)
+            if queue is not None:
+                queue.advance(env)
             self.simulate_unconnected_ev_soc()
             self.associate_chargers_to_electric_vehicles()
 
@@ -308,14 +313,20 @@ class CityLearnRuntimeService:
         """Battery capacity (kWh) of the vehicles that use each building's chargers, read from the charger
         simulations and the vehicle definitions (no naming convention). Cached on each building."""
         capacities = {ev.name: float(ev.battery.capacity) for ev in getattr(env, 'electric_vehicles', None) or []}
+        queue = getattr(env, '_online_ev_queue', None)
         fleet = {}
         for building in env.buildings:
             cached = getattr(building, '_ev_fleet_capacity_kwh', None)
             if cached is None:
                 names = set()
+                if queue is not None:           # SPEC-016 D-V6-90: the vehicles of the arrivals table
+                    names.update(queue.vehicles.get(building.name, ()))
                 for charger in building.electric_vehicle_chargers or []:
-                    names.update(str(v) for v in charger.charger_simulation.electric_vehicle_id
-                                 if isinstance(v, str) and v.strip() not in ('', 'nan'))
+                    # D-V6-93: the whole simulation window, not the episode view, so the value is the same
+                    # in every episode
+                    ids = object.__getattribute__(charger.charger_simulation, '__dict__').get(
+                        '_electric_vehicle_id', charger.charger_simulation.electric_vehicle_id)
+                    names.update(str(v) for v in ids if isinstance(v, str) and v.strip() not in ('', 'nan', 'NONE'))
                 cached = float(sum(capacities.get(name, 0.0) for name in names))
                 building._ev_fleet_capacity_kwh = cached
             fleet[building.name] = cached

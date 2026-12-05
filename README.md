@@ -3,7 +3,7 @@ CityLearn is an open source Farama Foundation Gymnasium environment for the impl
 
 ## CityLearn v3 MADRL thesis overlay
 
-This fork includes a CityLearn v3 experimental layer for cooperative MADRL training over the CityLearn v2 simulator: Dec-POMDP/CTDE wrappers, a common action grid and the thesis reward `thesis_indicators_v8` (three axes normalized by the uncontrolled run, team-mean common payoff). The layer is generic for any CityLearn v2 schema.
+This fork includes a CityLearn v3 experimental layer for cooperative MADRL training over the CityLearn v2 simulator: Dec-POMDP/CTDE wrappers, a common action grid and the thesis reward `thesis_indicators_v9` (three axes normalized by the uncontrolled run, team-mean common payoff). The layer is generic for any CityLearn v2 schema.
 
 The current thesis campaign (`factura_v21`, parent repository `configs/experiments/iquitos.yaml`) uses:
 

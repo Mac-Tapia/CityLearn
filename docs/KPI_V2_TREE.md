@@ -93,6 +93,8 @@ Community market (conditional):
 - `district_emissions_daily_average_baseline_kgco2`
 - `district_emissions_daily_average_delta_kgco2`
 - `district_emissions_ratio_to_baseline_total_ratio`
+- `district_emissions_ev_avoided_direct_{control,baseline,delta}_kgco2` (SPEC-016 D-V6-97: tailpipe CO2 of the combustion vehicles the EVs replace, per class `max(0, charged - V2G discharged) / kwh_per_km x tailpipe_co2_kg_per_km`; needs `electric_vehicle_classes` in the schema)
+- `district_emissions_net_direct_indirect_{control,baseline,delta}_kgco2` (D-V6-97: grid emissions minus the direct CO2 avoided)
 
 ### `solar_self_consumption`
 - `district_solar_self_consumption_total_generation_kwh`
@@ -113,6 +115,12 @@ Community market (conditional):
 - `district_ev_performance_departure_soc_deficit_mean_ratio`
 - `district_ev_total_charge_kwh`
 - `district_ev_total_v2g_export_kwh`
+- Online EV queue only (schema `electric_vehicle_queue: online`, SPEC-016 D-V6-90/D-V6-92, `citylearn/v3/ev_queue.py`):
+  `district_ev_queue_sessions_arrived_count`, `district_ev_queue_sessions_served_count`,
+  `district_ev_queue_sessions_unserved_count`, `district_ev_queue_served_ratio`, `district_ev_queue_wait_mean_h`,
+  `district_ev_queue_energy_not_delivered_kwh`, `district_ev_queue_charger_utilization_ratio`,
+  `district_ev_queue_charger_utilization_{unidirectional,bidirectional}_ratio`; per vehicle class
+  `district_ev_queue_<class>_<metric>_<unit>`; building twins `building_ev_queue_*`.
 
 ### `battery`
 - `district_battery_total_charge_kwh`

@@ -47,7 +47,7 @@ def test_reward_metadata_exposes_compensatory_hierarchy(algorithm, scenario):
     assert reward.metadata["axis_weights"] == EXPECTED_WEIGHTS[scenario]
     assert reward.metadata["weighting_method"] == "compensatory_hierarchical_weighted_sum"
     assert reward.metadata["axis_priority_order"] == list(CITYLEARN_V3_AXIS_PRIORITY_ORDER[scenario])
-    assert reward.metadata["profile"]["profile_name"] == f"{algorithm.lower()}_thesis_indicators_v8"
+    assert reward.metadata["profile"]["profile_name"] == f"{algorithm.lower()}_thesis_indicators_v9"
 
 
 def test_reward_profiles_are_the_three_thesis_madrl_plus_the_generic_one():
@@ -56,7 +56,7 @@ def test_reward_profiles_are_the_three_thesis_madrl_plus_the_generic_one():
 
     assert set(CITYLEARN_V3_MADRL_REWARD_PROFILES) == {"HAPPO", "MATD3", "MAAC", "MADRL"}
     reward = CityLearnV3MADRLRewardFunction({"central_agent": False}, algorithm="NEW_MADRL", scenario="E1")
-    assert reward.metadata["profile"]["profile_name"] == "generic_citylearn_v3_madrl_thesis_indicators_v8"
+    assert reward.metadata["profile"]["profile_name"] == "generic_citylearn_v3_madrl_thesis_indicators_v9"
 
 
 def test_effective_axis_contributions_are_auditable_and_exclude_service_terms():

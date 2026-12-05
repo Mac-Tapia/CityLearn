@@ -86,6 +86,14 @@ OE1_FLEXIBILITY_KPIS: tuple[str, ...] = (
     "ev_departure_soc_deficit_mean",
     "ev_charge_total",
     "ev_v2g_export_total",
+    # SPEC-016 D-V6-92 (owner, 2026-12-05): service of the online EV queue (citylearn.v3.ev_queue, D-V6-90)
+    "ev_sessions_arrived",
+    "ev_sessions_served",
+    "ev_sessions_unserved",
+    "ev_served_ratio",
+    "ev_wait_hours_mean",
+    "ev_energy_not_delivered",
+    "ev_charger_utilization",
 )
 
 OE2_EMISSIONS_KPIS: tuple[str, ...] = (
@@ -96,6 +104,12 @@ OE2_EMISSIONS_KPIS: tuple[str, ...] = (
     "carbon_emissions_daily_average_control",
     "carbon_emissions_daily_average_baseline",
     "carbon_emissions_daily_average_delta",
+    # SPEC-016 D-V6-97 (owner, 2026-12-05): direct CO2 avoided by the EVs and grid minus direct; reported, outside
+    # the 26 comparable KPIs (no *_control twin, no *_delta: configs/thesis/hypotheses.yaml fixes the 26)
+    "ev_co2_avoided_direct",
+    "ev_co2_avoided_direct_baseline",
+    "co2_net_direct_indirect",
+    "co2_net_direct_indirect_baseline",
 )
 
 OE3_COST_KPIS: tuple[str, ...] = (
@@ -160,12 +174,17 @@ HIGHER_IS_BETTER: set[str] = {
     "battery_discharge_total",
     "battery_throughput_total",
     "battery_equivalent_full_cycles",
+    "ev_co2_avoided_direct",  # D-V6-97
+    "ev_co2_avoided_direct_baseline",
     "ev_departure_met_count",
     "ev_departure_within_tolerance_count",
     "ev_departure_success_rate",
     "ev_departure_within_tolerance_rate",
     "ev_charge_total",
     "ev_v2g_export_total",
+    "ev_sessions_served",
+    "ev_served_ratio",
+    "ev_charger_utilization",
 }
 
 RATIO_TO_BASELINE_KPIS: set[str] = {
@@ -188,7 +207,13 @@ KPI_NOTES: Mapping[str, str] = {
     "pv_self_consumption_ratio": "CityLearn v2 PV self-consumption ratio for autoconsumption.",
     "battery_throughput_total": "CityLearn v2 district battery throughput in kWh.",
     "ev_v2g_export_total": "CityLearn v2 EV vehicle-to-grid export in kWh.",
+    "ev_sessions_arrived": "D-V6-92: arrivals that asked to charge in the online queue (exogenous, reported).",
+    "ev_served_ratio": "D-V6-92: served / (served + unserved) sessions of the online queue; still waiting at the end censored.",
+    "ev_energy_not_delivered": "D-V6-92: energy to full asked by the unserved plus the shortfall of departures below the required SOC.",
+    "ev_charger_utilization": "D-V6-92: connected socket-hours / available socket-hours of the episode.",
     "carbon_emissions": "CityLearn v2 district CO2 ratio to baseline.",
+    "ev_co2_avoided_direct": "D-V6-97: tailpipe CO2 of the combustion vehicles the EVs replace, over the km of the net energy charged into the EVs (kgCO2, control); delta in district_emissions_ev_avoided_direct_delta_kgco2.",
+    "co2_net_direct_indirect": "D-V6-97: district grid emissions minus the direct CO2 avoided by the EVs (kgCO2, control); delta in district_emissions_net_direct_indirect_delta_kgco2.",
     "carbon_emissions_control": "Total district greenhouse gas emissions under control in kgCO2.",
     "carbon_emissions_baseline": "Total district greenhouse gas emissions for the CityLearn v2 baseline in kgCO2.",
     "carbon_emissions_delta": "Control minus baseline total district greenhouse gas emissions in kgCO2.",

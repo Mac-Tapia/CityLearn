@@ -148,7 +148,7 @@
     },
     "profiles": {
       "HAPPO": {
-        "profile_name": "happo_thesis_indicators_v8",
+        "profile_name": "happo_thesis_indicators_v9",
         "axis_weight_multipliers": {
           "flex": 1.0,
           "carbon": 1.0,
@@ -164,14 +164,15 @@
           "dso_excess": 0.0
         },
         "carbon_subweights": {
-          "carbon_net": 0.3333333333333333,
-          "carbon_delta": 0.3333333333333333,
-          "carbon_ci_import": 0.3333333333333333
+          "carbon_net": 0.25,
+          "carbon_delta": 0.0,
+          "carbon_ci_import": 0.25,
+          "carbon_ev_direct": 0.5
         },
         "cost_subweights": {
-          "cost_net": 0.3333333333333333,
-          "cost_delta": 0.3333333333333333,
-          "cost_peak_billing": 0.3333333333333333,
+          "cost_net": 0.5,
+          "cost_delta": 0.0,
+          "cost_peak_billing": 0.5,
           "cost_price_signal": 0.0
         },
         "dso_limit_kw": null,
@@ -191,7 +192,7 @@
         "ev_idle_deficit_weight": 0.25
       },
       "MATD3": {
-        "profile_name": "matd3_thesis_indicators_v8",
+        "profile_name": "matd3_thesis_indicators_v9",
         "axis_weight_multipliers": {
           "flex": 1.0,
           "carbon": 1.0,
@@ -207,14 +208,15 @@
           "dso_excess": 0.0
         },
         "carbon_subweights": {
-          "carbon_net": 0.3333333333333333,
-          "carbon_delta": 0.3333333333333333,
-          "carbon_ci_import": 0.3333333333333333
+          "carbon_net": 0.25,
+          "carbon_delta": 0.0,
+          "carbon_ci_import": 0.25,
+          "carbon_ev_direct": 0.5
         },
         "cost_subweights": {
-          "cost_net": 0.3333333333333333,
-          "cost_delta": 0.3333333333333333,
-          "cost_peak_billing": 0.3333333333333333,
+          "cost_net": 0.5,
+          "cost_delta": 0.0,
+          "cost_peak_billing": 0.5,
           "cost_price_signal": 0.0
         },
         "dso_limit_kw": null,
@@ -234,7 +236,7 @@
         "ev_idle_deficit_weight": 0.25
       },
       "MAAC": {
-        "profile_name": "maac_thesis_indicators_v8",
+        "profile_name": "maac_thesis_indicators_v9",
         "axis_weight_multipliers": {
           "flex": 1.0,
           "carbon": 1.0,
@@ -250,14 +252,15 @@
           "dso_excess": 0.0
         },
         "carbon_subweights": {
-          "carbon_net": 0.3333333333333333,
-          "carbon_delta": 0.3333333333333333,
-          "carbon_ci_import": 0.3333333333333333
+          "carbon_net": 0.25,
+          "carbon_delta": 0.0,
+          "carbon_ci_import": 0.25,
+          "carbon_ev_direct": 0.5
         },
         "cost_subweights": {
-          "cost_net": 0.3333333333333333,
-          "cost_delta": 0.3333333333333333,
-          "cost_peak_billing": 0.3333333333333333,
+          "cost_net": 0.5,
+          "cost_delta": 0.0,
+          "cost_peak_billing": 0.5,
           "cost_price_signal": 0.0
         },
         "dso_limit_kw": null,

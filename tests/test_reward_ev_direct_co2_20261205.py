@@ -1,0 +1,115 @@
+"""SPEC-016 D-V6-97 (owner 2026-12-05, 'añadelo'; halves by the owner): the direct CO2 the EVs avoid is the
+direct half of the CO2 axis.
+
+The CO2 axis is the indirect reduction (grid: carbon_net, carbon_ci_import) and the direct reduction
+(carbon_ev_direct: tailpipe CO2 of the combustion vehicle of each class over the km of the net battery energy).
+Small stand-ins, no dataset.
+"""
+from __future__ import annotations
+
+from types import SimpleNamespace
+
+import numpy as np
+import pytest
+
+from citylearn.v3.reward import (CITYLEARN_V3_MADRL_REWARD_PROFILES, CITYLEARN_V3_REWARD_PROFILE_VERSION,
+                                 CITYLEARN_V3_REWARD_TERMS, CityLearnV3MADRLRewardFunction)
+
+CLASSES = {'moto': {'kwh_per_km': 0.039, 'tailpipe_co2_kg_per_km': 0.0481},
+           'pickup': {'kwh_per_km': 0.267, 'tailpipe_co2_kg_per_km': 0.249}}
+STEPS = 48
+
+
+def _charger(charger_id, consumption, efficiency=0.9):
+    return SimpleNamespace(charger_id=charger_id, efficiency=efficiency, electricity_consumption=list(consumption))
+
+
+def _schema():
+    return {'electric_vehicle_classes': CLASSES,
+            'buildings': {'Building_0': {'chargers': {
+                'b0_moto': {'hardware': {'vehicle_class': 'moto'}},
+                'b0_pickup': {'hardware': {'vehicle_class': 'pickup'}}}},
+                'Building_1': {'chargers': {}}}}
+
+
+def _buildings(moto_kwh=0.0, pickup_kwh=0.0):
+    b0 = SimpleNamespace(name='Building_0', time_step=0,
+                         electric_vehicle_chargers=[_charger('b0_moto', [moto_kwh]*STEPS),
+                                                    _charger('b0_pickup', [pickup_kwh]*STEPS)])
+    b1 = SimpleNamespace(name='Building_1', time_step=0, electric_vehicle_chargers=[])
+    return [b0, b1]
+
+
+def _reward(buildings, *, direct=True, monkeypatch=None):
+    reward = CityLearnV3MADRLRewardFunction({'seconds_per_time_step': 3600, 'central_agent': False},
+                                            algorithm='MATD3', scenario='E2',
+                                            axis_weights={'flex': 0.25, 'carbon': 0.6, 'cost': 0.15})
+    reward.attach_buildings(buildings)
+    monkeypatch.setattr(reward, '_baseline_net', lambda i, o, n: n)
+    factors = reward.ev_direct_factors(_schema(), buildings)
+    reward.attach_ev_direct_factors(factors)
+    hours = np.arange(STEPS) % 24
+    nets = [40 + 10*np.sin(hours/24*2*np.pi), 6 + 2*np.sin(hours/24*2*np.pi)]
+    # uncontrolled run: the moto charges 0.5 kWh and the pickup 3 kWh at the grid every step (eff 0.9)
+    series = [np.full(STEPS, (0.5*0.9*0.0481/0.039) + (3.0*0.9*0.249/0.267)), None] if direct else None
+    refs = reward.set_baseline_series(nets, [np.full(STEPS, 0.2)]*2, [np.full(STEPS, 0.6669)]*2,
+                                      ev_direct_series=series)
+    return reward, refs
+
+
+def _observations():
+    return [{'net_electricity_consumption': 40.0, 'electricity_pricing': 0.2, 'carbon_intensity': 0.6669},
+            {'net_electricity_consumption': 6.0, 'electricity_pricing': 0.2, 'carbon_intensity': 0.6669}]
+
+
+def test_the_co2_axis_has_a_direct_term_sharing_it_with_the_indirect_ones():
+    assert CITYLEARN_V3_REWARD_PROFILE_VERSION == 'thesis_indicators_v9'
+    axis, kpi, source, status = CITYLEARN_V3_REWARD_TERMS['carbon_ev_direct']
+    assert axis == 'carbon' and kpi == 'ev_co2_avoided_direct' and 'D-V6-97' in source and status == 'defined'
+    for profile in CITYLEARN_V3_MADRL_REWARD_PROFILES.values():
+        w = profile['carbon_subweights']
+        # owner 2026-12-05: indirect half (grid, 1/4 + 1/4) and direct half (EV, 1/2); the axis weight is unchanged
+        assert w['carbon_net'] == w['carbon_ci_import'] == pytest.approx(0.25) and w['carbon_ev_direct'] == 0.5
+        assert w['carbon_delta'] == 0.0
+        without = CityLearnV3MADRLRewardFunction._without_term(w, 'carbon_ev_direct')
+        assert without['carbon_net'] == without['carbon_ci_import'] == pytest.approx(0.5)     # v8 halves
+
+
+def test_factors_come_from_the_class_of_each_charger():
+    buildings = _buildings()
+    factors = CityLearnV3MADRLRewardFunction.ev_direct_factors(_schema(), buildings)
+    assert factors[0]['b0_moto'] == (pytest.approx(0.0481/0.039), 0.9)
+    assert factors[0]['b0_pickup'][0] == pytest.approx(0.249/0.267)
+    assert factors[1] == {}                                       # no charger: the term does not apply
+    assert CityLearnV3MADRLRewardFunction.ev_direct_factors({}, buildings) == [{}, {}]
+
+
+def test_avoided_kg_counts_the_battery_side_net_energy(monkeypatch):
+    buildings = _buildings(moto_kwh=1.0, pickup_kwh=-2.0)         # pickup discharges by V2G
+    reward, _ = _reward(buildings, monkeypatch=monkeypatch)
+    expected = 1.0*0.9*0.0481/0.039 + (-2.0/0.9)*0.249/0.267
+    assert reward._ev_direct_kg(0) == pytest.approx(expected) and reward._ev_direct_kg(1) is None
+
+
+def test_the_reference_is_the_uncontrolled_magnitude_and_building_without_evs_keeps_the_v8_halves(monkeypatch):
+    reward, refs = _reward(_buildings(), monkeypatch=monkeypatch)
+    expected = 0.5*0.9*0.0481/0.039 + 3.0*0.9*0.249/0.267
+    assert refs['carbon_ev_direct_term'][0] == pytest.approx(expected) and refs['carbon_ev_direct_term'][1] is None
+    assert refs['uncontrolled_saturation_fraction'] == 0.0
+
+
+def test_charging_more_than_without_control_raises_the_co2_reward(monkeypatch):
+    low, _ = _reward(_buildings(moto_kwh=0.0, pickup_kwh=0.0), monkeypatch=monkeypatch)
+    high, _ = _reward(_buildings(moto_kwh=0.5, pickup_kwh=3.0), monkeypatch=monkeypatch)
+    r_low = low.calculate(_observations())
+    r_high = high.calculate(_observations())
+    assert r_high[0] > r_low[0]                                   # the building with EVs is rewarded
+    assert r_high[1] == pytest.approx(r_low[1])                   # the building without EVs is unchanged
+
+
+def test_without_the_class_factors_the_reward_is_the_v8_one(monkeypatch):
+    with_direct, _ = _reward(_buildings(), direct=False, monkeypatch=monkeypatch)
+    with_direct.attach_ev_direct_factors([{}, {}])
+    values = with_direct.calculate(_observations())
+    assert all(np.isfinite(values))
+    assert with_direct._baseline_ref('carbon_ev_direct_term', 0) is None

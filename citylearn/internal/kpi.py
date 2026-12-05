@@ -286,6 +286,103 @@ class CityLearnKPIService:
             'ev_v2g_export_total_kwh': float(v2g_export_total_kwh),
         }
 
+    # SPEC-016 D-V6-92 (owner, 2026-12-05): service KPIs of the online EV queue (citylearn.v3.ev_queue): name in the
+    # extended table, then (subfamily metric, unit) of its CityLearn v2 name, district_ev_queue_<metric>_<unit>.
+    EV_QUEUE_KPIS = (
+        ('ev_sessions_arrived_count', 'sessions_arrived', 'count'),
+        ('ev_sessions_served_count', 'sessions_served', 'count'),
+        ('ev_sessions_unserved_count', 'sessions_unserved', 'count'),
+        ('ev_served_ratio', 'served', 'ratio'),
+        ('ev_wait_hours_mean', 'wait_mean', 'h'),
+        ('ev_energy_not_delivered_kwh', 'energy_not_delivered', 'kwh'),
+        ('ev_charger_utilization_ratio', 'charger_utilization', 'ratio'),
+        ('ev_charger_utilization_unidirectional_ratio', 'charger_utilization_unidirectional', 'ratio'),
+        ('ev_charger_utilization_bidirectional_ratio', 'charger_utilization_bidirectional', 'ratio'),
+    )
+
+    def _ev_queue_rows(self, building_name: Optional[str], level: str) -> List[Dict[str, object]]:
+        """D-V6-92: rows of the online queue for one building (or the district, ``building_name`` None), overall
+        and per vehicle class (``<kpi>__<class>``); none without an online queue."""
+        queue = getattr(self.env, '_online_ev_queue', None)
+        core = getattr(queue, 'core', None)
+        if core is None:
+            return []
+        from citylearn.v3.ev_queue import service_metrics
+        t_final = int(max(getattr(self.env, 'time_step', 0), 0))
+        hours = float(getattr(self.env, 'seconds_per_time_step', 3600.0) or 3600.0)/3600.0
+        name = building_name if building_name is not None else 'District'
+        rows = []
+        overall = service_metrics(core, t_final, hours=hours, building=building_name)
+        overall['ev_charger_utilization_unidirectional_ratio'] = service_metrics(
+            core, t_final, hours=hours, building=building_name, bidirectional=False)['ev_charger_utilization_ratio']
+        overall['ev_charger_utilization_bidirectional_ratio'] = service_metrics(
+            core, t_final, hours=hours, building=building_name, bidirectional=True)['ev_charger_utilization_ratio']
+        rows += [self._metric(k, overall[k], name, level) for k, _, _ in self.EV_QUEUE_KPIS]
+        kinds = sorted({k.kind for k in core.sockets if building_name is None or k.building == building_name})
+        for kind in kinds:
+            per_class = service_metrics(core, t_final, hours=hours, building=building_name, kind=kind)
+            rows += [self._metric(f'{k}__{kind}', per_class[k], name, level)
+                     for k, _, _ in self.EV_QUEUE_KPIS if k in per_class]
+        return rows
+
+    def _ev_co2_avoided_direct(self, building_name: Optional[str]) -> Optional[Tuple[float, float]]:
+        """SPEC-016 D-V6-97 (owner, 2026-12-05): direct CO2 avoided by the EVs, (control, baseline) in kgCO2.
+
+        Per vehicle class: max(0, energy charged into the EV batteries - energy they discharged by V2G) / kwh_per_km
+        x tailpipe_co2_kg_per_km (schema ``electric_vehicle_classes``, written from ev_v6.yaml), summed over the
+        classes of a building (``building_name``) or of the district (None) up to the current step. Battery-side
+        energy = charger grid energy x charger efficiency when charging, / efficiency when discharging (declared:
+        the battery's own losses are not separated). The baseline is the uncontrolled reference of D-V6-70/D-V6-90
+        (immediate nominal charging, no V2G). None without the class factors in the schema.
+        """
+        env = self.env
+        schema = getattr(env, 'schema', None) or {}
+        classes = schema.get('electric_vehicle_classes') or {}
+        factors = {k: (float(v['kwh_per_km']), float(v['tailpipe_co2_kg_per_km'])) for k, v in classes.items()
+                   if isinstance(v, Mapping) and v.get('kwh_per_km') and v.get('tailpipe_co2_kg_per_km') is not None}
+        if not factors:
+            return None
+        reference = (getattr(env, '_uncontrolled_ev_charging', None) or {}).get('_charger_grid_kwh') or {}
+        control, baseline = {}, {}
+        for building in env.buildings:
+            if building_name is not None and building.name != building_name:
+                continue
+            t_final = int(max(building.time_step, 0))
+            declared = ((schema.get('buildings') or {}).get(building.name) or {}).get('chargers') or {}
+            for charger in building.electric_vehicle_chargers or []:
+                kind = ((declared.get(charger.charger_id) or {}).get('hardware') or {}).get('vehicle_class')
+                if kind not in factors:
+                    continue
+                efficiency = max(float(charger.efficiency or 1.0), 1e-9)
+                consumption = np.asarray(charger.electricity_consumption[0:t_final + 1], dtype='float64')
+                control[kind] = control.get(kind, 0.0) + float(np.clip(consumption, 0.0, None).sum())*efficiency \
+                    - float(np.clip(-consumption, 0.0, None).sum())/efficiency
+                grid = reference.get(f'{building.name}/{charger.charger_id}')
+                if grid is not None:
+                    baseline[kind] = baseline.get(kind, 0.0) + float(np.asarray(grid)[:t_final + 1].sum())*efficiency
+
+        def avoided(energy):
+            return float(sum(max(0.0, kwh)/factors[k][0]*factors[k][1] for k, kwh in energy.items()))
+        return avoided(control), avoided(baseline)
+
+    def _ev_co2_rows(self, building_name: Optional[str], level: str, grid_control: float,
+                     grid_baseline: float) -> List[Dict[str, object]]:
+        """D-V6-97: ev_co2_avoided_direct and co2_net_direct_indirect (grid emissions - direct avoided), each with
+        control, baseline and delta (control - baseline), in kgCO2."""
+        values = self._ev_co2_avoided_direct(building_name)
+        if values is None:
+            return []
+        name = building_name if building_name is not None else 'District'
+        avoided_c, avoided_b = values
+        net_c = self._to_scalar(grid_control) - avoided_c
+        net_b = self._to_scalar(grid_baseline) - avoided_b
+        return [self._metric('ev_co2_avoided_direct_control_total_kgco2', avoided_c, name, level),
+                self._metric('ev_co2_avoided_direct_baseline_total_kgco2', avoided_b, name, level),
+                self._metric('ev_co2_avoided_direct_delta_total_kgco2', avoided_c - avoided_b, name, level),
+                self._metric('co2_net_direct_indirect_control_total_kgco2', net_c, name, level),
+                self._metric('co2_net_direct_indirect_baseline_total_kgco2', net_b, name, level),
+                self._metric('co2_net_direct_indirect_delta_total_kgco2', net_c - net_b, name, level)]
+
     def _compute_bess_metrics(self, building) -> Dict[str, float]:
         t_final = int(max(building.time_step, 0))
         storage = building.electrical_storage
@@ -769,6 +866,8 @@ class CityLearnKPIService:
                 self._metric('ev_charge_total_kwh', ev_metrics['ev_charge_total_kwh'], building.name, 'building'),
                 self._metric('ev_v2g_export_total_kwh', ev_metrics['ev_v2g_export_total_kwh'], building.name, 'building'),
             ])
+            extended_building_rows.extend(self._ev_queue_rows(building.name, 'building'))     # D-V6-92
+            extended_building_rows.extend(self._ev_co2_rows(building.name, 'building', ce_c, ce_b))   # D-V6-97
             ev_departures_total += ev_metrics['departures_total']
             ev_departures_met += ev_metrics['departures_met']
             ev_departures_within_tolerance += ev_metrics['departures_within_tolerance']
@@ -931,6 +1030,8 @@ class CityLearnKPIService:
             self._metric('ev_charge_total_kwh', ev_charge_total, 'District', 'district'),
             self._metric('ev_v2g_export_total_kwh', ev_v2g_total, 'District', 'district'),
         ])
+        extended_district_rows.extend(self._ev_queue_rows(None, 'district'))     # D-V6-92
+        extended_district_rows.extend(self._ev_co2_rows(None, 'district', ce_c_env, ce_b_env))     # D-V6-97
 
         district_bess_cycles = None if bess_capacity_total <= 0.0 else bess_throughput_total / (2.0 * bess_capacity_total)
         district_bess_fade = None if bess_capacity_total <= 0.0 else bess_capacity_loss_total / bess_capacity_total
@@ -1261,6 +1362,22 @@ class CityLearnKPIService:
         ]
         for old_name, family, subfamily, metric, variant, unit in extended_map:
             map_from(extended_df, old_name, family, subfamily, metric, variant, unit)
+        # D-V6-97: direct CO2 avoided by the EVs and grid minus direct, <level>_emissions_<quantity>_<variant>_kgco2
+        for quantity in ('ev_co2_avoided_direct', 'co2_net_direct_indirect'):
+            stem = 'ev_avoided_direct' if quantity == 'ev_co2_avoided_direct' else 'net_direct_indirect'
+            for variant in ('control', 'baseline', 'delta'):
+                map_from(extended_df, f'{quantity}_{variant}_total_kgco2', 'emissions', stem, variant, None, 'kgco2')
+        # D-V6-92: online EV queue, overall (<level>_ev_queue_<metric>_<unit>) and per vehicle class
+        # (<level>_ev_queue_<class>_<metric>_<unit>, from the rows <kpi>__<class>)
+        queue_kpis = {old: (metric, unit) for old, metric, unit in self.EV_QUEUE_KPIS}
+        for old_name, (metric, unit) in queue_kpis.items():
+            map_from(extended_df, old_name, 'ev', 'queue', metric, None, unit)
+        for _, row in extended_df.iterrows():
+            base, _, kind = str(row['cost_function']).partition('__')
+            if kind and base in queue_kpis:
+                metric, unit = queue_kpis[base]
+                put(str(row['level']), str(row['name']), v2(str(row['level']), 'ev', f'queue_{kind}', metric, None, unit),
+                    row['value'])
 
         # Phase peaks have dynamic suffixes (L1/L2/L3) and are conditionally present.
         for _, row in extended_df.iterrows():

@@ -956,6 +956,11 @@ class BuildingOpsService:
         """Energy (kWh) of the vehicle's next trip after ``step``: the trip written on its next connection row of
         this building's charger CSVs (``electric_vehicle_trip_kwh``); 0 when the model has no such row."""
         building = self.building
+        queue = getattr(building, '_online_ev_queue', None)
+        if queue is not None:
+            # SPEC-016 D-V6-90: online queue, the trip of the vehicle's next arrival in the arrivals table plus
+            # the trips it made parked or unserved (not yet deducted)
+            return float(queue.next_trip_kwh(ev_name, step))
         table = getattr(building, '_ev_trip_table', None)
         if table is None:
             rows = {}

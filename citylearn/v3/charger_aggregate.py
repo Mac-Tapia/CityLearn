@@ -1,14 +1,20 @@
+# Decisions implemented here (governance/decision_traceability.yaml):
+#   D-V6-91: waiting EVs and their pending energy per class (queue_count, queue_pending_kwh)
 """Charger observations aggregated per vehicle class (SPEC-016 D-V6-49), for every MADRL of the v3 layer.
 
 With one block of observations per socket, an iquitos_v6 agent observed up to 355 values and, in 2026-11, the
 training no longer fitted in memory on an 80 GB GPU. Each socket stays its own action; the
-observation keeps every non-charger value of the building and replaces the seven values of each socket by five per vehicle class of the building:
+observation keeps every non-charger value of the building and replaces the seven values of each socket by seven per vehicle class of the building:
 
 - ``ev_<class>_occupied_fraction``: sockets with a connected vehicle / sockets of the class;
 - ``ev_<class>_soc_mean``: mean SOC of the connected vehicles (0 when none);
 - ``ev_<class>_pending_kwh``: energy still to charge, sum of max(0, required SOC - SOC) x battery capacity;
 - ``ev_<class>_next_departure_h``: hours to the first departure among the connected (0 when none);
-- ``ev_<class>_incoming_fraction``: sockets with an incoming vehicle / sockets of the class.
+- ``ev_<class>_incoming_fraction``: sockets with an incoming vehicle / sockets of the class;
+- ``ev_<class>_queue_count`` (SPEC-016 D-V6-91, owner 2026-12-05): vehicles of the class waiting for a socket in the
+  online queue (citylearn.v3.ev_queue, D-V6-90), bounded by the vehicles of the class that use the building;
+- ``ev_<class>_queue_pending_kwh`` (D-V6-91): their energy to full on arrival, bounded by that pool x capacity.
+  Without an online queue both are 0 (precomputed schedules have no waiting vehicles).
 
 The values come from the chargers and vehicles themselves (physical SOC and capacity), not from the possibly
 normalized observation vector; with normalized observations they are scaled to [0, 1] by their bounds.
@@ -22,7 +28,8 @@ from typing import Dict, List, Mapping
 import numpy as np
 from gymnasium import spaces
 
-FEATURES = ('occupied_fraction', 'soc_mean', 'pending_kwh', 'next_departure_h', 'incoming_fraction')
+FEATURES = ('occupied_fraction', 'soc_mean', 'pending_kwh', 'next_departure_h', 'incoming_fraction',
+            'queue_count', 'queue_pending_kwh')     # D-V6-91: the last two, the online queue
 DEPARTURE_BOUND_H = 24.0
 
 
@@ -56,6 +63,8 @@ class ChargerClassAggregator:
         self.keep: List[np.ndarray] = []
         self.groups: List[Dict[str, list]] = []
         self.capacity: List[Dict[str, float]] = []
+        self.pool: List[Dict[str, int]] = []
+        queue = getattr(self.base, '_online_ev_queue', None)
         for i, building in enumerate(self.base.buildings):
             row = names[i]
             self.keep.append(np.array([j for j, n in enumerate(row) if 'charger' not in n], dtype=int))
@@ -83,6 +92,15 @@ class ChargerClassAggregator:
                            if name in evs and (d or {}).get('vehicle_class') == kind]
                 caps[kind] = max(own) if own else max((float(ev.battery.capacity) for ev in evs.values()), default=1.0)
             self.capacity.append(caps)
+            # D-V6-91: bound of the waiting vehicles, the class's vehicles of the building (arrivals table), else
+            # the class's vehicles of the schema
+            pools = {}
+            for kind in groups:
+                pool = queue.pool(building.name, kind) if queue is not None else 0
+                if pool <= 0:
+                    pool = sum(1 for d in vehicle_defs.values() if (d or {}).get('vehicle_class') == kind)
+                pools[kind] = max(int(pool), 1)
+            self.pool.append(pools)
 
     def names(self, index: int) -> List[str]:
         row = self.env.observation_names[index]
@@ -93,7 +111,9 @@ class ChargerClassAggregator:
         low = list(np.asarray(space.low, dtype=np.float32)[self.keep[index]])
         high = list(np.asarray(space.high, dtype=np.float32)[self.keep[index]])
         for kind, chargers in self.groups[index].items():
-            bounds = (1.0, 1.0, len(chargers)*self.capacity[index][kind], DEPARTURE_BOUND_H, 1.0)
+            pool = self.pool[index][kind]
+            bounds = (1.0, 1.0, len(chargers)*self.capacity[index][kind], DEPARTURE_BOUND_H, 1.0,
+                      float(pool), pool*self.capacity[index][kind])
             low += [0.0]*len(FEATURES)
             high += [1.0]*len(FEATURES) if self.normalized else list(bounds)
         return spaces.Box(low=np.array(low, dtype=np.float32), high=np.array(high, dtype=np.float32), dtype=np.float32)
@@ -119,11 +139,17 @@ class ChargerClassAggregator:
             elif state == 2:
                 incoming += 1
         n = max(len(chargers), 1)
+        queue = getattr(self.base, '_online_ev_queue', None)
+        waiting, waiting_kwh = queue.queue_state(self.base.buildings[index].name, kind, t) if queue is not None             else (0, 0.0)
+        pool = self.pool[index][kind]
         values = [connected/n, float(np.mean(socs)) if socs else 0.0, pending,
-                  min(min(departures), DEPARTURE_BOUND_H) if departures else 0.0, incoming/n]
+                  min(min(departures), DEPARTURE_BOUND_H) if departures else 0.0, incoming/n,
+                  float(min(waiting, pool)), float(min(waiting_kwh, pool*self.capacity[index][kind]))]
         if self.normalized:
             values[2] = values[2]/max(n*self.capacity[index][kind], 1e-9)
             values[3] = values[3]/DEPARTURE_BOUND_H
+            values[5] = values[5]/pool
+            values[6] = values[6]/max(pool*self.capacity[index][kind], 1e-9)
         return values
 
     def transform(self, index: int, vector: np.ndarray) -> np.ndarray:

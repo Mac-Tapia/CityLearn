@@ -142,13 +142,30 @@ class CityLearnDecPOMDPEnv(ParallelEnv):
                                         "month": months,
                                         "rate": np.asarray(table["demand_usd_kw_month"],
                                                            dtype=float)[start:start + months.size]})
+            # SPEC-016 D-V6-97: per-charger factors of the direct CO2 term and the uncontrolled run's avoided CO2.
+            ev_direct_series = None
+            if hasattr(reward_function, "attach_ev_direct_factors"):
+                factors = reward_function.ev_direct_factors(getattr(core, "schema", None) or {}, buildings)
+                reward_function.attach_ev_direct_factors(factors)
+                grid = (getattr(core, "_uncontrolled_ev_charging", None) or {}).get("_charger_grid_kwh") or {}
+                ev_direct_series = []
+                for b, row in zip(buildings, factors):
+                    series = None
+                    for charger_id, (kg_per_kwh, efficiency) in row.items():
+                        kwh = grid.get(f"{b.name}/{charger_id}")
+                        if kwh is None:
+                            continue
+                        part = np.asarray(kwh, dtype=float) * efficiency * kg_per_kwh
+                        series = part if series is None else series[:part.size] + part[:series.size]
+                    ev_direct_series.append(series)
             reward_function.set_baseline_series(
                 [uncontrolled_net_series(b) for b in buildings],
                 [np.asarray(b.pricing.electricity_pricing, dtype=float) for b in buildings],
                 [np.asarray(b.carbon_intensity.carbon_intensity, dtype=float) for b in buildings],
                 bill_series=bill_series,
                 export_price_series=[np.asarray(b.electricity_export_pricing, dtype=float)
-                                     if hasattr(b, "electricity_export_pricing") else None for b in buildings])
+                                     if hasattr(b, "electricity_export_pricing") else None for b in buildings],
+                ev_direct_series=ev_direct_series)
         # SPEC-016 D-V6-75: the pending demand charge of the reward, over c x p_ref_i, is a local observation of every
         # agent (after the bill fields), so actor and critic see the state the spread reward depends on (MAAC's
         # critic reads only local observations). Its space is [0, the bound declared by peak_debt_bound].

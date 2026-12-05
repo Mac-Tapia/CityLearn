@@ -105,7 +105,7 @@ CLI (`python -m uc3m.application.training.cli`, configured by
 - EV: charger loadpoints embedded in the building spaces; pickup (camioneta)
   loadpoints are bidirectional (V2L/V2B) and motorcycle/mototaxi EVs remain
   charge-only. The charger inventory is the one of the dataset build manifest.
-- Reward: `thesis_indicators_v8`, collaborative team mean (identical-interest
+- Reward: `thesis_indicators_v9`, collaborative team mean (identical-interest
   game). Every term and every axis (flexibility, CO2, cost) is normalized by
   its mean magnitude in the uncontrolled run of the loaded split, including
   the peak-demand billing in the cost axis reference and a separate reference

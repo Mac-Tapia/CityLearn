@@ -1,6 +1,9 @@
 # Decisions implemented here (governance/decision_traceability.yaml):
 #   D-M3-25: uncontrolled_net_series, the whole-split baseline of the reward axis references
 #   D-V6-70: the uncontrolled reference includes unmanaged EV charging (uncontrolled_ev_charging)
+#   D-V6-90: with an online queue the reference runs its own queue (uncontrolled_online_ev_charging)
+#   D-V6-96: in that reference every class, pickups included, charges at nominal power to full and releases
+#   D-V6-97: grid energy of each socket in the reference ('_charger_grid_kwh'), for the direct CO2 avoided by the EVs
 """The uncontrolled reference of one step, the same for the v3 reward and the KPIs (SPEC-015 D-M3-23).
 
 CityLearn's evaluate_v2 compares a DynamicsBuilding against WITHOUT_STORAGE_AND_PARTIAL_LOAD_BUT_WITH_PV: the net
@@ -65,45 +68,109 @@ def uncontrolled_ev_charging(buildings, electric_vehicles, *, hours: float = Non
     out = {b.name: {k: np.zeros(length or 0) for k in ('grid_kwh', 'delivered_kwh', 'served_trip_kwh',
                                                       'unserved_trip_kwh', 'standby_loss_kwh')} for b in buildings}
     events = sorted((int(t), r) for r, row in enumerate(rows) for t in np.flatnonzero(row[3][:length or 0] == 1))
+    per_charger = {}
     last_connected = {}
     for t, r in events:                       # connected steps only, in time order then building/charger order
         name, h, charger, states, ids, trips, charger_eff = rows[r]
         ev_id = ids[t]
         if not isinstance(ev_id, str) or ev_id not in evs:
             continue
-        ev = evs[ev_id]
-        battery = ev.battery
-        capacity = float(battery.capacity) or 1.0
         moved = last_connected.get(ev_id) == t - 1          # connected on another socket one step before
         last_connected[ev_id] = t
-        if moved:
-            # As the runtime (simulate_unconnected_ev_soc keeps a vehicle that is still connected at t - 1): a
-            # vehicle moved from one socket to another without an hour away makes no trip; its CSV trip row is
-            # ignored, as in the simulation (queue artefact reported 2026-12-04, iquitos_v6_trial14 B17 step 24).
-            pass
-        elif t == 0 or states[t - 1] != 1 or ids[t - 1] != ev_id:         # a new connection: the trip first
-            dod = getattr(battery, 'depth_of_discharge', 1.0)
-            dod = 1.0 if dod is None or not np.isfinite(dod) else float(np.clip(dod, 0.0, 1.0))
-            trip = max(float(trips[t]), 0.0)
-            served = min(trip, max(0.0, soc[ev_id] - (1.0 - dod))*capacity)
-            soc[ev_id] -= served/capacity
-            out[name]['served_trip_kwh'][t] += served
-            out[name]['unserved_trip_kwh'][t] += trip - served
-        power = float(charger.max_charging_power or 0.0)
-        battery_power = float(battery.nominal_power or power)
-        loss = float(getattr(battery, 'loss_coefficient', 0.0) or 0.0)
-        stored = max(0.0, soc[ev_id]*capacity*(1.0 - loss))         # Battery.charge starts from energy_init
-        out[name]['standby_loss_kwh'][t] += soc[ev_id]*capacity - stored
-        command = power*h*charger_eff
-        energy = max(0.0, min(command, battery_power*h, capacity - stored))
-        root = float(battery.efficiency)**0.5
-        new_stored = min(stored + energy*root, capacity)
-        delivered = new_stored - stored
-        soc[ev_id] = new_stored/capacity
-        out[name]['delivered_kwh'][t] += delivered
-        out[name]['grid_kwh'][t] += delivered/max(root, 1e-9)/max(charger_eff, 1e-9)
+        # As the runtime (simulate_unconnected_ev_soc keeps a vehicle that is still connected at t - 1): a
+        # vehicle moved from one socket to another without an hour away makes no trip; its CSV trip row is
+        # ignored, as in the simulation (queue artefact reported 2026-12-04, iquitos_v6_trial14 B17 step 24).
+        new = not moved and (t == 0 or states[t - 1] != 1 or ids[t - 1] != ev_id)
+        _charge_step(out[name], t, h, charger, evs[ev_id].battery, soc, ev_id,
+                     max(float(trips[t]), 0.0) if new else None, charger_eff, per_charger, name)
+    out['_charger_grid_kwh'] = per_charger
     out['_fleet'] = {name: {'initial_soc': initial[name], 'final_soc': soc[name],
                             'capacity_kwh': float(evs[name].battery.capacity)} for name in evs}
+    return out
+
+
+def _charge_step(out, t, h, charger, battery, soc, ev_id, trip, charger_eff, per_charger=None, building=None) -> None:
+    """One connected step of the uncontrolled reference: the trip of a new connection (``trip`` not None), then
+    nominal charging as CityLearn's charger and Battery.charge (see :func:`uncontrolled_ev_charging`)."""
+    capacity = float(battery.capacity) or 1.0
+    if trip is not None:                                       # a new connection: the trip first
+        dod = getattr(battery, 'depth_of_discharge', 1.0)
+        dod = 1.0 if dod is None or not np.isfinite(dod) else float(np.clip(dod, 0.0, 1.0))
+        served = min(trip, max(0.0, soc[ev_id] - (1.0 - dod))*capacity)
+        soc[ev_id] -= served/capacity
+        out['served_trip_kwh'][t] += served
+        out['unserved_trip_kwh'][t] += trip - served
+    power = float(charger.max_charging_power or 0.0)
+    battery_power = float(battery.nominal_power or power)
+    loss = float(getattr(battery, 'loss_coefficient', 0.0) or 0.0)
+    stored = max(0.0, soc[ev_id]*capacity*(1.0 - loss))         # Battery.charge starts from energy_init
+    out['standby_loss_kwh'][t] += soc[ev_id]*capacity - stored
+    command = power*h*charger_eff
+    energy = max(0.0, min(command, battery_power*h, capacity - stored))
+    root = float(battery.efficiency)**0.5
+    new_stored = min(stored + energy*root, capacity)
+    delivered = new_stored - stored
+    soc[ev_id] = new_stored/capacity
+    out['delivered_kwh'][t] += delivered
+    grid = delivered/max(root, 1e-9)/max(charger_eff, 1e-9)
+    out['grid_kwh'][t] += grid
+    if per_charger is not None:                     # D-V6-97: '<building>/<charger id>' -> grid kWh per step
+        key = f'{building}/{charger.charger_id}'
+        if key not in per_charger:
+            per_charger[key] = np.zeros(out['grid_kwh'].size)
+        per_charger[key][t] += grid
+
+
+def uncontrolled_online_ev_charging(env) -> dict:
+    """SPEC-016 D-V6-90/D-V6-96: the uncontrolled reference of an online-queue schema runs its OWN queue.
+
+    Same arrivals, plug rule (D-V6-84), FIFO and rest as the environment's queue (citylearn.v3.ev_queue.QueueCore),
+    but every connected vehicle, pickups included, charges immediately at the nominal power of its socket (no V2G)
+    and releases the socket when full or at its departure; so the reference serves the sessions that the builder's
+    fifo_queue rule serves. Returns the dictionary of :func:`uncontrolled_ev_charging` plus ``'_queue'`` (the core).
+    """
+    from citylearn.v3.ev_queue import FULL_TOLERANCE, REQUIRED_SOC, QueueCore, QueueSession, Socket
+    queue = env._online_ev_queue
+    tracker = env.episode_tracker
+    start, steps = int(tracker.episode_start_time_step), int(tracker.episode_time_steps)
+    evs = {ev.name: ev for ev in env.electric_vehicles}
+    soc = {name: float(np.clip(getattr(ev.battery, 'initial_soc', 1.0) or 0.0, 0.0, 1.0)) for name, ev in evs.items()}
+    initial = dict(soc)
+    core = QueueCore([QueueSession(s.building, s.vehicle, s.kind, s.arrival, s.departure, s.trip_kwh)
+                      for s in queue.arrivals],
+                     [Socket(b.name, kind, i, bi) for i, (b, _, kind, bi) in enumerate(queue.chargers)],
+                     params=queue.params, thresholds=queue.thresholds,
+                     capacities={n: float(ev.battery.capacity) for n, ev in evs.items()},
+                     reserve=queue.reserve, start=start, steps=steps, gap=queue.gap)
+    out = {b.name: {k: np.zeros(steps) for k in ('grid_kwh', 'delivered_kwh', 'served_trip_kwh',
+                                                 'unserved_trip_kwh', 'standby_loss_kwh')} for b in env.buildings}
+
+    def soc_last(vehicle):
+        return soc.get(vehicle, 1.0)
+
+    per_charger = {}
+
+    def full(socket):
+        return soc_last(socket.connected.vehicle) >= REQUIRED_SOC - FULL_TOLERANCE
+
+    for t in range(steps):
+        if t == 0:
+            core.begin(soc_last)
+        else:
+            core.advance(t, soc_last, full)
+        for socket in core.sockets:
+            s = socket.connected
+            if s is None or s.vehicle not in evs:
+                continue
+            building, charger = queue.chargers[socket.index][0], queue.chargers[socket.index][1]
+            h = float(getattr(building, 'seconds_per_time_step', 3600.0))/3600.0
+            _charge_step(out[building.name], t, h, charger, evs[s.vehicle].battery, soc, s.vehicle,
+                         s.trip_total_kwh if s.connect == t else None, float(charger.get_efficiency(1.0, True)),
+                         per_charger, building.name)
+    out['_charger_grid_kwh'] = per_charger
+    out['_fleet'] = {name: {'initial_soc': initial[name], 'final_soc': soc[name],
+                            'capacity_kwh': float(evs[name].battery.capacity)} for name in evs}
+    out['_queue'] = core
     return out
 
 
@@ -114,10 +181,14 @@ def attach_uncontrolled_ev_charging(env) -> dict:
     core = getattr(env, 'unwrapped', env)
     buildings = list(getattr(core, 'buildings', []) or [])
     tracker = getattr(core, 'episode_tracker', None)
-    key = (getattr(tracker, 'episode_start_time_step', None), getattr(tracker, 'episode_end_time_step', None))
+    key = (getattr(tracker, 'episode_start_time_step', None), getattr(tracker, 'episode_end_time_step', None),
+           getattr(core, '_online_ev_queue', None) is not None)
     if buildings and getattr(buildings[0], '_uncontrolled_ev_key', None) == key:
         return getattr(core, '_uncontrolled_ev_charging', {})
-    result = uncontrolled_ev_charging(buildings, getattr(core, 'electric_vehicles', []))
+    if getattr(core, '_online_ev_queue', None) is not None:      # D-V6-90: its own queue, per window
+        result = uncontrolled_online_ev_charging(core)
+    else:
+        result = uncontrolled_ev_charging(buildings, getattr(core, 'electric_vehicles', []))
     for building in buildings:
         building._uncontrolled_ev_charging_kwh = result[building.name]['grid_kwh']
         building._uncontrolled_ev_key = key

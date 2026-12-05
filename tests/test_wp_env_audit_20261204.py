@@ -187,7 +187,8 @@ def test_uncontrolled_run_never_saturates_and_axes_keep_their_scale():
 def test_delta_terms_left_the_weighted_reward_and_the_axes_split_in_halves():
     from citylearn.v3.reward import CITYLEARN_V3_MADRL_REWARD_PROFILES as P
     for profile in P.values():
-        assert profile['carbon_subweights'] == {'carbon_net': 0.5, 'carbon_delta': 0.0, 'carbon_ci_import': 0.5}
+        # SPEC-016 D-V6-97 (owner 2026-12-05): indirect half (grid) and direct half (EV) of the CO2 axis
+        assert profile['carbon_subweights'] == {'carbon_net': 0.25, 'carbon_delta': 0.0, 'carbon_ci_import': 0.25, 'carbon_ev_direct': 0.5}
         assert profile['cost_subweights']['cost_delta'] == 0.0
         assert profile['cost_subweights']['cost_net'] == profile['cost_subweights']['cost_peak_billing'] == 0.5
 

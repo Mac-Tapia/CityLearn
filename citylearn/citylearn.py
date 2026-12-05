@@ -1261,6 +1261,16 @@ class CityLearnEnv(Environment, Env):
         for ev in self.electric_vehicles:
             ev.reset()
 
+        # SPEC-016 D-V6-90: online EV queue (schema electric_vehicle_queue: online). It clears the socket rows of
+        # this episode window and writes the connections of steps 0 and 1 before the runtime reads them.
+        from citylearn.v3 import ev_queue as _ev_queue
+        if _ev_queue.online(self.schema):
+            if getattr(self, '_online_ev_queue', None) is None:
+                self._online_ev_queue = _ev_queue.OnlineEvQueue(self)
+            self._online_ev_queue.reset(self)
+        else:
+            self._online_ev_queue = None
+
         # SPEC-016 D-V6-41/D-V6-70 (finding of 2026-12-04): simulate_unconnected_ev_soc runs after each advance and
         # looks at the transition t -> t+1, so the transition 0 -> 1 of a new episode was never seen: a vehicle
         # incoming at row 0 and connected at row 1 kept its SOC and its trip energy vanished (neither served nor

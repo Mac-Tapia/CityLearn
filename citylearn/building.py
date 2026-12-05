@@ -2391,6 +2391,7 @@ class Building(Environment):
         # SPEC-016 D-V6-41 (2026-12-04): trip energy the vehicles of this building could not take from their
         # battery above its minimum SOC (internal/runtime.py _endogenous_arrival), per time step in kWh.
         self._ev_unserved_trip_kwh = np.zeros(self.episode_tracker.episode_time_steps, dtype=float)
+        self._ev_trip_table = None   # SPEC-016 D-V6-93: next-trip table of this episode window (building_ops)
         self.__net_electricity_consumption_cost = np.zeros(self.episode_tracker.episode_time_steps, dtype='float32')
         self.__power_outage_signal = self.reset_power_outage_signal()
         self.__chargers_electricity_consumption = np.zeros(self.episode_tracker.episode_time_steps, dtype='float32')
@@ -2446,6 +2447,17 @@ class Building(Environment):
         self.weather.end_time_step = end_time_step
         self.pricing.end_time_step = end_time_step
         self.carbon_intensity.end_time_step = end_time_step
+        # SPEC-016 D-V6-93 (2026-12-05): the charger CSVs are cut once to the simulation window at load
+        # (internal/loading.py), but every consumer indexes them with the episode step (env.time_step). They were
+        # never re-cut to the episode, so an episode that did not start at the simulation start read the rows of
+        # the first episode. Each charger simulation is now a view of its episode window (relative to the
+        # simulation start), as the other time series; in-place writes of the online queue (D-V6-90) persist.
+        offset = int(getattr(self.episode_tracker, 'simulation_start_time_step', 0) or 0)
+        for charger in getattr(self, 'electric_vehicle_chargers', None) or []:
+            simulation = getattr(charger, 'charger_simulation', None)
+            if simulation is not None:
+                simulation.start_time_step = int(start_time_step) - offset
+                simulation.end_time_step = int(end_time_step) - offset
 
     @property
     def electric_vehicle_unserved_trip_kwh(self) -> np.ndarray:

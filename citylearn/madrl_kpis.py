@@ -181,6 +181,28 @@ CITYLEARN_V2_KPI_GROUPS: Mapping[str, Mapping[str, tuple[str, ...]]] = {
         "ev_v2g_export_total": (
             "district_ev_total_v2g_export_kwh",
         ),
+        # SPEC-016 D-V6-92: service KPIs of the online EV queue (internal/kpi.py EV_QUEUE_KPIS)
+        "ev_sessions_arrived": (
+            "district_ev_queue_sessions_arrived_count",
+        ),
+        "ev_sessions_served": (
+            "district_ev_queue_sessions_served_count",
+        ),
+        "ev_sessions_unserved": (
+            "district_ev_queue_sessions_unserved_count",
+        ),
+        "ev_served_ratio": (
+            "district_ev_queue_served_ratio",
+        ),
+        "ev_wait_hours_mean": (
+            "district_ev_queue_wait_mean_h",
+        ),
+        "ev_energy_not_delivered": (
+            "district_ev_queue_energy_not_delivered_kwh",
+        ),
+        "ev_charger_utilization": (
+            "district_ev_queue_charger_utilization_ratio",
+        ),
     },
     "emissions": {
         "carbon_emissions": (
@@ -204,6 +226,19 @@ CITYLEARN_V2_KPI_GROUPS: Mapping[str, Mapping[str, tuple[str, ...]]] = {
         ),
         "carbon_emissions_daily_average_delta": (
             "district_emissions_daily_average_delta_kgco2",
+        ),
+        # SPEC-016 D-V6-97: direct CO2 avoided by the EVs and grid minus direct (internal/kpi.py _ev_co2_rows)
+        "ev_co2_avoided_direct": (
+            "district_emissions_ev_avoided_direct_control_kgco2",
+        ),
+        "ev_co2_avoided_direct_baseline": (
+            "district_emissions_ev_avoided_direct_baseline_kgco2",
+        ),
+        "co2_net_direct_indirect": (
+            "district_emissions_net_direct_indirect_control_kgco2",
+        ),
+        "co2_net_direct_indirect_baseline": (
+            "district_emissions_net_direct_indirect_baseline_kgco2",
         ),
     },
     "costs": {
@@ -309,6 +344,13 @@ LEGACY_VALUE_FALLBACKS: Mapping[str, tuple[str, ...]] = {
     "ev_departure_soc_deficit_mean": ("ev_departure_soc_deficit_mean",),
     "ev_charge_total": ("ev_charge_total_kwh",),
     "ev_v2g_export_total": ("ev_v2g_export_total_kwh",),
+    "ev_sessions_arrived": ("ev_sessions_arrived_count",),  # D-V6-92
+    "ev_sessions_served": ("ev_sessions_served_count",),  # D-V6-92
+    "ev_sessions_unserved": ("ev_sessions_unserved_count",),  # D-V6-92
+    "ev_served_ratio": ("ev_served_ratio",),  # D-V6-92
+    "ev_wait_hours_mean": ("ev_wait_hours_mean",),  # D-V6-92
+    "ev_energy_not_delivered": ("ev_energy_not_delivered_kwh",),  # D-V6-92
+    "ev_charger_utilization": ("ev_charger_utilization_ratio",),  # D-V6-92
     "carbon_emissions": ("carbon_emissions_total",),
     "carbon_emissions_control": ("carbon_emissions_control_total_kgco2",),
     "carbon_emissions_baseline": ("carbon_emissions_baseline_total_kgco2",),
@@ -319,6 +361,10 @@ LEGACY_VALUE_FALLBACKS: Mapping[str, tuple[str, ...]] = {
     "carbon_emissions_daily_average_control": ("carbon_emissions_control_daily_average_kgco2",),
     "carbon_emissions_daily_average_baseline": ("carbon_emissions_baseline_daily_average_kgco2",),
     "carbon_emissions_daily_average_delta": ("carbon_emissions_delta_daily_average_kgco2",),
+    "ev_co2_avoided_direct": ("ev_co2_avoided_direct_control_total_kgco2",),  # D-V6-97
+    "ev_co2_avoided_direct_baseline": ("ev_co2_avoided_direct_baseline_total_kgco2",),  # D-V6-97
+    "co2_net_direct_indirect": ("co2_net_direct_indirect_control_total_kgco2",),  # D-V6-97
+    "co2_net_direct_indirect_baseline": ("co2_net_direct_indirect_baseline_total_kgco2",),  # D-V6-97
     "electricity_cost": ("cost_total",),
     "electricity_cost_control": ("cost_control_total_eur",),
     "electricity_cost_baseline": ("cost_baseline_total_eur",),

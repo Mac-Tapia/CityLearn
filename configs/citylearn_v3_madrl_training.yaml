@@ -97,11 +97,11 @@ reward:
       flex: 0.15
       carbon: 0.25
       cost: 0.60
-  # Derived from citylearn/v3/reward.py CITYLEARN_V3_MADRL_REWARD_PROFILES (thesis_indicators_v8, SPEC-015 D-M3-25);
+  # Derived from citylearn/v3/reward.py CITYLEARN_V3_MADRL_REWARD_PROFILES (thesis_indicators_v9, SPEC-015 D-M3-25, SPEC-016 D-V6-97);
   # the 3 MADRL share one profile; any other backend receives the generic MADRL profile.
   profiles:
     HAPPO:
-      profile_name: "happo_thesis_indicators_v8"
+      profile_name: "happo_thesis_indicators_v9"
       axis_weight_multipliers:
         flex: 1.0
         carbon: 1.0
@@ -115,13 +115,14 @@ reward:
         load_factor: 0.3333333333333333
         dso_excess: 0.0
       carbon_subweights:
-        carbon_net: 0.3333333333333333
-        carbon_delta: 0.3333333333333333
-        carbon_ci_import: 0.3333333333333333
+        carbon_net: 0.25
+        carbon_delta: 0.0
+        carbon_ci_import: 0.25
+        carbon_ev_direct: 0.5
       cost_subweights:
-        cost_net: 0.3333333333333333
-        cost_delta: 0.3333333333333333
-        cost_peak_billing: 0.3333333333333333
+        cost_net: 0.5
+        cost_delta: 0.0
+        cost_peak_billing: 0.5
         cost_price_signal: 0.0
       dso_limit_kw: null
       peak_reference_kw: 25.0
@@ -139,7 +140,7 @@ reward:
       ev_urgency_deficit_weight: 0.3
       ev_idle_deficit_weight: 0.25
     MATD3:
-      profile_name: "matd3_thesis_indicators_v8"
+      profile_name: "matd3_thesis_indicators_v9"
       axis_weight_multipliers:
         flex: 1.0
         carbon: 1.0
@@ -153,13 +154,14 @@ reward:
         load_factor: 0.3333333333333333
         dso_excess: 0.0
       carbon_subweights:
-        carbon_net: 0.3333333333333333
-        carbon_delta: 0.3333333333333333
-        carbon_ci_import: 0.3333333333333333
+        carbon_net: 0.25
+        carbon_delta: 0.0
+        carbon_ci_import: 0.25
+        carbon_ev_direct: 0.5
       cost_subweights:
-        cost_net: 0.3333333333333333
-        cost_delta: 0.3333333333333333
-        cost_peak_billing: 0.3333333333333333
+        cost_net: 0.5
+        cost_delta: 0.0
+        cost_peak_billing: 0.5
         cost_price_signal: 0.0
       dso_limit_kw: null
       peak_reference_kw: 25.0
@@ -177,7 +179,7 @@ reward:
       ev_urgency_deficit_weight: 0.3
       ev_idle_deficit_weight: 0.25
     MAAC:
-      profile_name: "maac_thesis_indicators_v8"
+      profile_name: "maac_thesis_indicators_v9"
       axis_weight_multipliers:
         flex: 1.0
         carbon: 1.0
@@ -191,13 +193,14 @@ reward:
         load_factor: 0.3333333333333333
         dso_excess: 0.0
       carbon_subweights:
-        carbon_net: 0.3333333333333333
-        carbon_delta: 0.3333333333333333
-        carbon_ci_import: 0.3333333333333333
+        carbon_net: 0.25
+        carbon_delta: 0.0
+        carbon_ci_import: 0.25
+        carbon_ev_direct: 0.5
       cost_subweights:
-        cost_net: 0.3333333333333333
-        cost_delta: 0.3333333333333333
-        cost_peak_billing: 0.3333333333333333
+        cost_net: 0.5
+        cost_delta: 0.0
+        cost_peak_billing: 0.5
         cost_price_signal: 0.0
       dso_limit_kw: null
       peak_reference_kw: 25.0
