@@ -316,8 +316,12 @@ class CityLearnLoadingService:
         if building_schema.get('pricing', None) is not None:
             pricing = pd.read_csv(os.path.join(schema['root_directory'], building_schema['pricing']))
             # SPEC-016 D-V6-69 (owner 2026-12-04): an optional explicit export price column (citylearn.v3.export_tariff).
-            export_pricing = (pricing.pop('electricity_export_pricing').to_numpy(dtype=float)
+            # Read without mutating the frame (audit 2026-12-05): pd.read_csv may be served from a shared cache
+            # (scripts/citylearn_v3_training_common._csv_read_cache), and pop() removed the column from the cached
+            # frame, so a resumed process lost the export tariff and settled exports at the purchase price.
+            export_pricing = (pricing['electricity_export_pricing'].to_numpy(dtype=float)
                               if 'electricity_export_pricing' in pricing.columns else None)
+            pricing = pricing.drop(columns=['electricity_export_pricing'], errors='ignore')
             pricing = Pricing(**pricing.to_dict('list'), noise_std=noise_std)
         else:
             pricing = Pricing(
