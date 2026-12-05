@@ -34,7 +34,10 @@ def make_citylearn_v3_env(
     if use_citylearn_v3_reward:
         reward_kwargs = dict(merged_citylearn_kwargs.get("reward_function_kwargs") or {})
         reward_kwargs.setdefault("algorithm", madrl_algorithm or "MADRL")
-        reward_kwargs.setdefault("scenario", scenario or "E1")
+        # Audit 2026-12-04: the scenario fixes the axis weights of the reward; it is required, never E1 by default.
+        if scenario is None and reward_kwargs.get("scenario") is None:
+            raise ValueError("make_citylearn_v3_env needs scenario (E1, E2 or E3): the v3 reward does not default to E1")
+        reward_kwargs.setdefault("scenario", scenario)
         merged_citylearn_kwargs.setdefault(
             "reward_function",
             "citylearn.v3.reward.CityLearnV3MADRLRewardFunction",

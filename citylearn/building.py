@@ -18,6 +18,12 @@ from citylearn.power_outage import PowerOutage
 from citylearn.preprocessing import Normalize, PeriodicNormalization
 from citylearn.utilities import parse_bool
 
+
+def _export_tariff():
+    """citylearn.v3.export_tariff, imported lazily (citylearn.v3 imports this module)."""
+    from citylearn.v3 import export_tariff
+    return export_tariff
+
 LOGGER = logging.getLogger()
 logging.basicConfig(level=logging.INFO)
 
@@ -343,7 +349,7 @@ class Building(Environment):
     def net_electricity_consumption_cost_without_storage_and_pv(self) -> np.ndarray:
         """net_electricity_consumption_without_storage_and_pv` cost time series, in [$]."""
 
-        return self.pricing.electricity_pricing[0:self.time_step + 1] * self.net_electricity_consumption_without_storage_and_pv
+        return self._settle_cost(self.net_electricity_consumption_without_storage_and_pv)
 
     @property
     def net_electricity_consumption_without_storage_and_pv(self) -> np.ndarray:
@@ -368,7 +374,7 @@ class Building(Environment):
     def net_electricity_consumption_cost_without_storage(self) -> np.ndarray:
         """`net_electricity_consumption_without_storage` cost time series, in [$]."""
 
-        return self.pricing.electricity_pricing[0:self.time_step + 1] * self.net_electricity_consumption_without_storage
+        return self._settle_cost(self.net_electricity_consumption_without_storage)
 
     @property
     def net_electricity_consumption_without_storage(self) -> np.ndarray:
@@ -386,13 +392,22 @@ class Building(Environment):
         However, if there are chargers and EVs, they need to charge per usual, so that consumption is added
         This is what allows to check if the control mechanism affects the grid balancing scheme for EVs for example.
         """
+        # SPEC-016 D-V6-70 (owner, 2026-12-04): the EVs still charge without control. The comment above described
+        # that, but the code removed all charger energy; the reference now adds the unmanaged charging (immediate,
+        # nominal power, no V2G; citylearn.v3.baseline.uncontrolled_ev_charging), when it has been computed.
+        n = self.time_step + 1
+        series = getattr(self, '_uncontrolled_ev_charging_kwh', None)
+        uncontrolled_ev = np.zeros(n)
+        if series is not None:
+            series = np.asarray(series, dtype=float)[:n]
+            uncontrolled_ev[:series.size] = series
         return self.net_electricity_consumption - np.sum([
             self.cooling_storage_electricity_consumption,
             self.heating_storage_electricity_consumption,
             self.dhw_storage_electricity_consumption,
             self.electrical_storage_electricity_consumption,
             self.chargers_electricity_consumption,
-        ], axis=0)
+        ], axis=0) + uncontrolled_ev
 
     @property
     def net_electricity_consumption_emission(self) -> np.ndarray:
@@ -2373,6 +2388,9 @@ class Building(Environment):
         self.__energy_to_non_shiftable_load = self.energy_simulation.non_shiftable_load.copy()
         self.__net_electricity_consumption = np.zeros(self.episode_tracker.episode_time_steps, dtype='float32')
         self.__net_electricity_consumption_emission = np.zeros(self.episode_tracker.episode_time_steps, dtype='float32')
+        # SPEC-016 D-V6-41 (2026-12-04): trip energy the vehicles of this building could not take from their
+        # battery above its minimum SOC (internal/runtime.py _endogenous_arrival), per time step in kWh.
+        self._ev_unserved_trip_kwh = np.zeros(self.episode_tracker.episode_time_steps, dtype=float)
         self.__net_electricity_consumption_cost = np.zeros(self.episode_tracker.episode_time_steps, dtype='float32')
         self.__power_outage_signal = self.reset_power_outage_signal()
         self.__chargers_electricity_consumption = np.zeros(self.episode_tracker.episode_time_steps, dtype='float32')
@@ -2428,6 +2446,14 @@ class Building(Environment):
         self.weather.end_time_step = end_time_step
         self.pricing.end_time_step = end_time_step
         self.carbon_intensity.end_time_step = end_time_step
+
+    @property
+    def electric_vehicle_unserved_trip_kwh(self) -> np.ndarray:
+        """Unserved trip energy (kWh) of the building's vehicles per time step, up to the current one."""
+        series = getattr(self, '_ev_unserved_trip_kwh', None)
+        if series is None:
+            return np.zeros(self.time_step + 1, dtype=float)
+        return np.asarray(series[:self.time_step + 1], dtype=float)
 
     def update_variables(self):
         """Update cooling, heating, dhw and net electricity consumption as well as net electricity consumption cost and carbon emissions."""
@@ -2517,11 +2543,26 @@ class Building(Environment):
         self.__net_electricity_consumption[self.time_step] = net_electricity_consumption
 
         # net electriciy consumption cost
-        self.__net_electricity_consumption_cost[self.time_step] = net_electricity_consumption*self.pricing.electricity_pricing[self.time_step]
+        # SPEC-016 D-V6-69 (owner 2026-12-04): import at the import price, export at the export tariff (citylearn.v3.export_tariff).
+        self.__net_electricity_consumption_cost[self.time_step] = _export_tariff().settle_scalar(
+            float(net_electricity_consumption), float(self.pricing.electricity_pricing[self.time_step]),
+            float(self.electricity_export_pricing[self.time_step]))
 
         # net electriciy consumption emission. Net billing (owner decision 2026-11-01): exported
         # energy displaces thermal generation of the isolated grid, so it is not clipped at zero.
         self.__net_electricity_consumption_emission[self.time_step] = net_electricity_consumption*self.carbon_intensity.carbon_intensity[self.time_step]
+
+    @property
+    def electricity_export_pricing(self) -> np.ndarray:
+        """Export price series of the current pricing window, in [$/kWh] (citylearn.v3.export_tariff)."""
+
+        return _export_tariff().export_prices(self)
+
+    def _settle_cost(self, net: np.ndarray) -> np.ndarray:
+        """Cost of a net energy series from t=0: import at the import price, export at the export price."""
+
+        n = self.time_step + 1
+        return _export_tariff().settle(net, self.pricing.electricity_pricing[0:n], self.electricity_export_pricing[0:n])
 
     def set_net_electricity_consumption_cost(self, value: float, time_step: int = None):
         """Override net electricity consumption cost at a given time step."""
@@ -2671,7 +2712,7 @@ class DynamicsBuilding(Building):
     def net_electricity_consumption_cost_without_storage_and_partial_load_and_pv(self) -> np.ndarray:
         """net_electricity_consumption_without_storage_and_partial_load_and_pv` cost time series, in [$]."""
 
-        return self.pricing.electricity_pricing[0:self.time_step + 1] * self.net_electricity_consumption_without_storage_and_partial_load_and_pv
+        return self._settle_cost(self.net_electricity_consumption_without_storage_and_partial_load_and_pv)
 
     @property
     def net_electricity_consumption_without_storage_and_partial_load_and_pv(self) -> np.ndarray:
@@ -2698,7 +2739,7 @@ class DynamicsBuilding(Building):
     def net_electricity_consumption_cost_without_storage_and_partial_load(self) -> np.ndarray:
         """`net_electricity_consumption_without_storage_and_partial_load` cost time series, in [$]."""
 
-        return self.pricing.electricity_pricing[0:self.time_step + 1] * self.net_electricity_consumption_without_storage_and_partial_load
+        return self._settle_cost(self.net_electricity_consumption_without_storage_and_partial_load)
 
     @property
     def net_electricity_consumption_without_storage_and_partial_load(self):

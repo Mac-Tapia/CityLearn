@@ -4,28 +4,35 @@ from __future__ import annotations
 
 import argparse
 import os
-import sys
 import traceback
 from pathlib import Path
 
 import torch
 
 from checkpoint_state import restore_owner_training_state, wrap_save_with_training_state
+import episode_resume
 from episode_resume import EpisodeResumeError
 from happo_exact_resume import (
+    ALGORITHM,
+    SMOKE_FRAGMENTS_ENV,
     install_episode_checkpoints,
+    effective_fragments,
     install_exact_resume,
     interval_notes,
+    rollout_length,
     load_checkpoint as load_happo_checkpoint,
     preserved_progress_log,
     restore_progress_log,
     run_fingerprint,
 )
 from citylearn_v3_training_common import (
+    action_semantics,
+    critic_input_description,
     CityLearnHARLEnv,
     FiniteTensorBoardWriter,
     add_common_citylearn_args,
     add_external_path,
+    append_algorithm_diagnostics,
     citylearn_v3_training_report,
     clamp_happo_n_rollout_threads,
     configure_torch_runtime,
@@ -68,6 +75,17 @@ def parse_args():
     )
     parser.add_argument("--ppo-epoch", default=5, type=int,
                         help="PPO actor epochs per update. Higher = more GPU work + sample efficiency.")
+    # WP-ALG item 4 (owner 2026-12-04): F PPO iterations per environment episode, each on a fragment of
+    # episode_time_steps / F steps with the critic bootstrapping between fragments (HARL compute() on the last
+    # share_obs). 1 = the previous one iteration per simulated year.
+    parser.add_argument("--rollout-fragments-per-episode", default=1, type=int,
+                        help="PPO iterations per episode (must divide --episode-time-steps); 1 = one per episode.")
+    # WP-ALG audit B4: only a smoke run (short episode) may reduce the fragments to a divisor of its episode.
+    parser.add_argument("--smoke-allow-fragment-reduction", action="store_true",
+                        default=os.environ.get(SMOKE_FRAGMENTS_ENV, "") == "1",
+                        help="Smoke runs only: use the largest divisor of a short episode not above the requested "
+                             "fragments (also MADRL_SMOKE_ALLOW_FRAGMENT_REDUCTION=1); otherwise a request that does "
+                             "not divide the episode fails.")
     parser.add_argument("--critic-epoch", default=5, type=int,
                         help="Critic epochs per update. Higher = more GPU work + sample efficiency.")
     parser.add_argument("--log-interval", default=1, type=int)
@@ -77,8 +95,9 @@ def parse_args():
     parser.add_argument("--critic-lr", default=5.0e-4, type=float)
     parser.add_argument("--max-grad-norm", default=10.0, type=float,
                         help="Author default, happo.yaml algo.max_grad_norm.")
-    parser.add_argument("--gamma", default=0.9999, type=float,
-                        help="Discount factor. Use 0.9999 for year-long (8760-step) episodes.")
+    parser.add_argument("--gamma", default=0.99, type=float,
+                        help="Discount factor; default 0.99, the authors' value and the lowest of the campaign grid "
+                             "(configs/algorithms/native.yaml hyperparameter_grid gamma [0.99, 0.999]; WP-ALG 2026-12-04).")
     parser.add_argument("--use-recurrent-policy", action="store_true",
                         help="Enable GRU recurrent policy in HARL for temporal sequence learning.")
     parser.add_argument("--action-aggregation", default="prod", choices=("mean", "prod"),
@@ -113,6 +132,53 @@ def apply_real_action_masks(runner, action_map, agents):
         actor.set_real_action_mask(mask)
         counts[agent] = int(sum(mask))
     return counts
+
+
+def happo_policy_spread(runner, action_map, agents) -> dict:
+    """Std and Gaussian entropy of every actor over its real equipment (HARL DiagGaussian, state-independent std:
+    sigmoid(log_std / std_x_coef) * std_y_coef). Reads parameters only: no random draw."""
+    import math
+
+    per_agent = {}
+    for actor, agent in zip(list(getattr(runner, "actor", []) or []), agents):
+        head = next((m for m in actor.actor.modules()
+                     if hasattr(m, "log_std") and hasattr(m, "std_x_coef") and hasattr(m, "std_y_coef")), None)
+        if head is None:
+            continue
+        with torch.no_grad():
+            std = (torch.sigmoid(head.log_std / head.std_x_coef) * head.std_y_coef).detach().cpu().reshape(-1)
+        real = [i for i, output in enumerate(action_map[agent]) if not output["inert"] and i < std.numel()]
+        values = [float(std[i]) for i in real]
+        per_agent[agent] = {
+            "std_mean": float(sum(values) / len(values)) if values else None,
+            "entropy": float(sum(0.5 * math.log(2 * math.pi * math.e * v * v) for v in values)) if values else None,
+            "real_dimensions": len(values),
+        }
+    stds = [row["std_mean"] for row in per_agent.values() if row["std_mean"] is not None]
+    ents = [row["entropy"] for row in per_agent.values() if row["entropy"] is not None]
+    return {"policy_std_mean": float(sum(stds) / len(stds)) if stds else None,
+            "policy_entropy_mean": float(sum(ents) / len(ents)) if ents else None,
+            "per_agent": per_agent}
+
+
+def install_happo_episode_diagnostics(runner, output_dir, action_map, agents, *, fragments_per_episode: int,
+                                      start_episode: int) -> None:
+    """Append one diagnostics record per environment episode (every F-th after_update)."""
+    original = runner.after_update
+    state = {"fragments": 0, "episode": int(start_episode)}
+
+    def after_update_with_diagnostics():
+        original()
+        state["fragments"] += 1
+        if state["fragments"] % max(1, int(fragments_per_episode)):
+            return
+        state["episode"] += 1
+        append_algorithm_diagnostics(output_dir, {
+            "algorithm": "HAPPO", "phase": "train", "training_episode": state["episode"],
+            "env_episode": state["episode"] - 1, "ppo_iterations": int(fragments_per_episode),
+            **happo_policy_spread(runner, action_map, agents)})
+
+    runner.after_update = after_update_with_diagnostics
 
 
 def main() -> int:
@@ -159,9 +225,12 @@ def main() -> int:
     # SPEC-015 D-M3-14: the exact checkpoint is verified before anything is built (fails closed), and the
     # legacy heuristic resume never runs together with --no-resume or --resume-exact.
     resume_exact = bool(getattr(args, "resume_exact", False))
-    exact_checkpoint = load_happo_checkpoint(output_dir, args) if resume_exact else None
-    exact_offset = int(exact_checkpoint["episode"]) if exact_checkpoint is not None else 0
+    # WP-ALG audit A1: the same arguments, learner code, environment code and dataset, or no exact resume.
     exact_fingerprint = run_fingerprint(args)
+    exact_code = episode_resume.code_fingerprint(ALGORITHM, args.schema_path)
+    exact_checkpoint = (load_happo_checkpoint(output_dir, args, run=exact_fingerprint, code=exact_code)
+                        if resume_exact else None)
+    exact_offset = int(exact_checkpoint["episode"]) if exact_checkpoint is not None else 0
     resume_plan = discover_job_resume_plan(
         output_dir,
         algorithm="happo",
@@ -171,6 +240,7 @@ def main() -> int:
         allow_resume=bool(getattr(args, "resume", True)) and not resume_exact,
         output_root=training_output_root,
     )
+    episode_resume.refuse_heuristic_resume_with_providers(resume_plan)   # WP-ALG audit M4
     if resume_plan.get("active"):
         configured_episodes = int(resume_plan["remaining_episodes"])
         configured_num_env_steps = int(resume_plan["remaining_num_env_steps"])
@@ -289,10 +359,17 @@ def main() -> int:
     algo_args["device"]["cuda"] = bool(gpu_runtime["cuda_enabled"])
     algo_args["device"]["torch_threads"] = args.torch_threads
     algo_args["train"]["n_rollout_threads"] = rollout_threads
-    algo_args["train"]["episode_length"] = args.episode_time_steps
+    requested_fragments = max(1, int(getattr(args, "rollout_fragments_per_episode", 1) or 1))
+    fragments = effective_fragments(args.episode_time_steps, requested_fragments,
+                                    allow_reduction=bool(args.smoke_allow_fragment_reduction))
+    if fragments != requested_fragments:
+        print(f"[happo] {requested_fragments} rollout fragments do not divide the {args.episode_time_steps}-step "
+              f"episode; using {fragments}", flush=True)
+    algo_args["train"]["episode_length"] = rollout_length(args.episode_time_steps, fragments)
     algo_args["train"]["num_env_steps"] = runner_num_env_steps
-    algo_args["train"]["log_interval"] = max(1, int(args.log_interval))
-    algo_args["train"]["eval_interval"] = max(1, int(args.eval_interval))
+    # HARL's log and weight-save intervals count its iterations; F of them make one environment episode.
+    algo_args["train"]["log_interval"] = max(1, int(args.log_interval))*fragments
+    algo_args["train"]["eval_interval"] = max(1, int(args.eval_interval))*fragments
     algo_args["eval"]["use_eval"] = False
     algo_args["logger"]["log_dir"] = str(artifact_dirs["checkpoints"])
     algo_args["model"]["hidden_sizes"] = [args.hidden_size, args.hidden_size]
@@ -369,12 +446,18 @@ def main() -> int:
     # heuristic resume, whose state is not exact); with one in-process environment only.
     exact_resume_info = {"resumed_from_episode": exact_offset if exact_checkpoint is not None else None,
                          "checkpoints": "per_episode", "notes": []}
+    # WP-ALG item 9: policy spread of every actor after each environment episode (installed first, so the
+    # checkpoint wrapper below runs it before saving the episode).
+    install_happo_episode_diagnostics(runner, output_dir, action_map, list(map_adapter.agents),
+                                      fragments_per_episode=fragments, start_episode=exact_offset)
     if exact_checkpoint is not None:
-        exact_resume_info["restored"] = install_exact_resume(runner, exact_checkpoint)
-        exact_resume_info["notes"] = interval_notes(algo_args, exact_offset)
+        exact_resume_info["restored"] = install_exact_resume(runner, exact_checkpoint,
+                                                             fragments_per_episode=fragments)
+        exact_resume_info["notes"] = interval_notes(algo_args, exact_offset*fragments)
     if not resume_plan.get("active") and rollout_threads == 1:
         install_episode_checkpoints(runner, output_dir, start_episode=exact_offset,
-                                    target_episodes=configured_episodes, fingerprint=exact_fingerprint)
+                                    target_episodes=configured_episodes, fingerprint=exact_fingerprint,
+                                    fragments_per_episode=fragments, code_fingerprint=exact_code)
     elif not resume_plan.get("active"):
         exact_resume_info["checkpoints"] = "unavailable_with_parallel_rollout_threads"
     report = citylearn_v3_training_report(None)
@@ -386,6 +469,13 @@ def main() -> int:
         "episodes": configured_episodes,
         "num_env_steps": configured_num_env_steps,
         "episode_length": args.episode_time_steps,
+        "rollout_fragments_per_episode": fragments,
+        "rollout_fragments_requested": requested_fragments,
+        "rollout_fragments_reduced_for_smoke": fragments != requested_fragments,
+        "ppo_rollout_length": algo_args["train"]["episode_length"],
+        "ppo_iterations_per_episode": fragments,
+        "use_proper_time_limits": bool(algo_args["train"].get("use_proper_time_limits")),
+        "algorithm_diagnostics": "data/algorithm_diagnostics.jsonl",
         "hidden_sizes": algo_args["model"]["hidden_sizes"],
         "actor_lr": algo_args["model"]["lr"],
         "critic_lr": algo_args["model"]["critic_lr"],
@@ -396,6 +486,9 @@ def main() -> int:
         "torch_threads": args.torch_threads,
         "share_param": algo_args["algo"]["share_param"],
         "ctde_state_type": env_args["state_type"],
+        # WP-ALG audit M2/M5: what the critic reads and how an output becomes the simulator's action.
+        **critic_input_description(map_adapter),
+        **action_semantics("HAPPO", map_adapter),
         "n_rollout_threads": algo_args["train"]["n_rollout_threads"],
         "actor_num_mini_batch": num_mini_batch,
         "critic_num_mini_batch": num_mini_batch,

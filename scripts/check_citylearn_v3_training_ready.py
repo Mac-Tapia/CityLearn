@@ -82,7 +82,7 @@ def _pip_check() -> str:
     return output
 
 
-def _citylearn_v3_smoke(schema_path: Optional[str] = None, scenario: Optional[str] = "E1") -> Dict[str, Any]:
+def _citylearn_v3_smoke(schema_path: Optional[str], scenario: str) -> Dict[str, Any]:
     from citylearn.v3 import describe_environment, make_citylearn_v3_env, make_citylearn_v3_project_env
 
     if schema_path:
@@ -464,8 +464,8 @@ def _schema_dataset_integrity(schema_path: Optional[str] = None) -> Dict[str, An
 
 
 def _citylearn_v3_training_adapter_normalization_smoke(
-    schema_path: Optional[str] = None,
-    scenario: Optional[str] = "E1",
+    schema_path: Optional[str],
+    scenario: str,
 ) -> Dict[str, Any]:
     from citylearn_v3_training_common import CityLearnV3BackendAdapter
 

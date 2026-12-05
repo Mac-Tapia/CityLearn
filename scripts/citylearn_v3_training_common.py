@@ -739,10 +739,10 @@ if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 from uc3m.application.training.layout import (  # noqa: E402
     ensure_artifact_layout,
-    job_run_relative_parts,
+    job_run_relative_parts,  # noqa: F401 - re-exported facade (tests/unit/application/training/test_layout.py)
     normalize_algorithm_dir,
     normalize_scenario_dir,
-    resolve_job_run_dir,
+    resolve_job_run_dir,  # noqa: F401 - re-exported facade (colab scripts, tools/training)
 )
 
 
@@ -7066,6 +7066,16 @@ def _write_statistical_comparison_artifacts(
     return comparison_dir
 
 
+def results_schema_path(args) -> Optional[str]:
+    """Audit L-5 (WP-ALG, 2026-12-04): the schema a run was built on, for a later replay of its trace.
+
+    The resolved --schema-path, or None when the launcher ran on the adapter's default schema
+    (citylearn.dec_pomdp.DEFAULT_17_BUILDING_EV_SCHEMA); generate_citylearn_v3_building_detail_report reads it.
+    """
+    value = getattr(args, "schema_path", None)
+    return str(Path(value).resolve()) if value else None
+
+
 def write_minimal_results_json(
     *,
     output_dir: Path,
@@ -7094,6 +7104,7 @@ def write_minimal_results_json(
         "scenario": getattr(args, "scenario", None),
         "seed": getattr(args, "seed", None),
         "episode_time_steps": getattr(args, "episode_time_steps", None),
+        "schema_path": results_schema_path(args),
         "output_dir": str(output_dir),
         "status": "completed_with_salvage",
         "salvage_reason": (f"{type(error).__name__}: {error}" if error is not None else "artifact_writer_failed"),
@@ -7252,6 +7263,7 @@ def write_training_artifacts(
         "scenario": args.scenario,
         "seed": args.seed,
         "episode_time_steps": args.episode_time_steps,
+        "schema_path": results_schema_path(args),
         "output_dir": str(output_dir),
         "artifact_layout": _artifact_layout_payload(dirs),
         "artifact_profile": artifact_profile,
@@ -7648,14 +7660,120 @@ def _first_space_dimension(space: Any) -> int:
     return int(shape[0])
 
 
+# WP-ALG (owner 2026-12-04): per-episode evidence of each learner (phase, policy spread, actor saturation, entropy).
+ALGORITHM_DIAGNOSTICS = "algorithm_diagnostics.jsonl"
+TRAINING_PHASES = ("warmup", "train")
+
+
+# D-M3-30: end of split = time limit (Pardo et al., 2018).
+def time_limit_truncations(dones: Mapping[str, bool]) -> Dict[str, bool]:
+    """WP-ALG item 3: which episode ends are time limits (Pardo et al. 2018, ICML "Time Limits in RL").
+
+    CityLearn has no absorbing state: ``terminated`` only says the split's data ran out
+    (citylearn/citylearn.py ``terminated``: ``time_step >= time_steps``) and ``truncated`` is always False, so
+    every episode end is the time limit of an infinite-horizon control task and the learner must bootstrap.
+    """
+    return {agent: bool(done) for agent, done in dones.items()}
+
+
+def terminal_flags(dones, infos) -> np.ndarray:
+    """Done flags that are terminal states: an end marked ``bad_transition`` (time limit) is not one."""
+    dones = np.asarray(dones, dtype=bool)
+    truncated = np.array([bool(isinstance(info, Mapping) and info.get("bad_transition", False))
+                          for info in (infos or [])], dtype=bool)
+    if truncated.shape[0] != dones.shape[0]:
+        return dones
+    return dones & ~truncated.reshape((-1,) + (1,) * (dones.ndim - 1))
+
+
+def _json_scalar(value):
+    if isinstance(value, np.generic):
+        return value.item()
+    if isinstance(value, np.ndarray):
+        return value.tolist()
+    return str(value)
+
+
+def append_algorithm_diagnostics(output_dir: Path, record: Mapping[str, Any]) -> Path:
+    """Append one episode record to ``<output>/data/algorithm_diagnostics.jsonl``.
+
+    Written before the episode checkpoint, so the exact-resume rewind (episode_resume) cuts it back with the
+    other series the launcher appends to.
+    """
+    path = Path(output_dir) / "data" / ALGORITHM_DIAGNOSTICS
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with open(path, "a", encoding="utf-8") as stream:
+        stream.write(json.dumps(dict(record), default=_json_scalar, sort_keys=True) + "\n")
+        stream.flush()
+    return path
+
+
+# WP-ALG audit M5 (2026-12-04): how a policy output becomes the action the simulator receives. Written to
+# results.json (hyperparameters.action_semantics_version / action_semantics) so an evaluation can refuse a policy
+# trained under other semantics. v1 (until factura_v21): linear MATD3 head, a [-1, 1] output clipped to each
+# channel's bounds, evenly spaced BESS levels. v2: the semantics below.
+ACTION_SEMANTICS_VERSION = "madrl.action_semantics.v2"
+_POLICY_OUTPUT = {
+    "HAPPO": "HARL DiagGaussian action (mean when deterministic) in [-1, 1] (clipped)",
+    "MATD3": "tanh-squashed deterministic actor onto the [-1, 1] Box (TD3), Gaussian exploration clipped to the Box",
+    "MAAC": "one categorical level index per real equipment (multi-discrete head)",
+}
+
+
+# D-M3-33(6): action semantics version written to results.json.
+def action_semantics(algorithm: str, adapter) -> Dict[str, Any]:
+    """The results.json fields that pin the policy-to-simulator action mapping of one attempt."""
+    from citylearn.v3.action_grid import BESS_ACTION_NAME, BESS_LEVELS, LEVELS
+    algorithm = str(algorithm).upper()
+    continuous = algorithm != "MAAC"
+    return {
+        "action_semantics_version": ACTION_SEMANTICS_VERSION,
+        "action_semantics": {
+            "version": ACTION_SEMANTICS_VERSION,
+            "policy_output": _POLICY_OUTPUT.get(algorithm, "unknown"),
+            "rescale": ("a' = low + (clip(a, -1, 1) + 1) / 2 (high - low) per channel (policy_action_to_env)"
+                        if continuous else "level index -> ActionGrid.decode (no rescale)"),
+            "grid_levels": int(LEVELS),
+            "grid_rounding": "nearest level (ActionGrid.round)" if continuous else "decode of the chosen level",
+            "bess_action_name": BESS_ACTION_NAME,
+            "bess_levels": [float(v) for v in BESS_LEVELS],
+            "inert_outputs": "padded outputs (index >= the building's action count) are cut before the simulator",
+        },
+    }
+
+
+# D-M3-33(5): critics read state() with extras (bounds 0 and 10/10/1).
+def critic_input_description(adapter) -> Dict[str, Any]:
+    """WP-ALG audit M2: what a centralized critic reads (CityLearnDecPOMDPEnv.state() with its critic-only extras)."""
+    return {"ctde_share_observation": "dec_pomdp_state_with_critic_extras",
+            "state_dim": int(adapter.state_dim), "critic_extra_dim": int(adapter.critic_extra_dim),
+            "critic_extra_names": list(getattr(adapter.env, "CRITIC_EXTRA_NAMES", ()) or ())}
+
+
 class CityLearnV3BackendAdapter:
     """Common adapter around ``citylearn.v3`` for external backend launchers."""
+
+    @property
+    def training_phase(self) -> str:
+        """WP-ALG item 8: ``warmup`` (random-action replay filling) or ``train``."""
+        return self.__dict__.get("_training_phase", "train")
+
+    # D-M3-34: warmup/train phase per episode.
+    def set_training_phase(self, phase: str) -> None:
+        """Tag the episodes that follow; the attribute is also set on the environment the reward supervisor
+        observes (CityLearnDecPOMDPEnv), so its episode records can carry the phase."""
+        if phase not in TRAINING_PHASES:
+            raise ValueError(f"unknown training phase {phase!r}; expected one of {TRAINING_PHASES}")
+        self.__dict__["_training_phase"] = phase
+        env = getattr(self, "env", None)
+        if env is not None:
+            setattr(env, "training_phase", phase)
 
     def __init__(
         self,
         *,
         schema_path: Optional[str] = None,
-        scenario: Optional[str] = "E1",
+        scenario: Optional[str] = None,
         seed: int = 0,
         episode_time_steps: int = 4,
         action_bins: int = 3,
@@ -7670,6 +7788,10 @@ class CityLearnV3BackendAdapter:
         resume_completed_episodes: int = 0,
         resume_preload_lightweight: bool = False,
     ):
+        # Audit 2026-12-04 (WP-ENV make_citylearn_v3_env): the scenario fixes the reward's axis weights; it is
+        # required, never E1 by default (the adapter used to default to "E1" silently).
+        if scenario is None or not str(scenario).strip():
+            raise ValueError("CityLearnV3BackendAdapter needs scenario (E1, E2 or E3); there is no default")
         ensure_project_paths()
         from citylearn.v3 import make_citylearn_v3_env, make_citylearn_v3_project_env
 
@@ -7799,8 +7921,18 @@ class CityLearnV3BackendAdapter:
             )
             for _ in self.agents
         ]
+        # WP-ALG item 5: state() ends with the critic-only day accumulators (SPEC-016 D-V6-64); they keep their
+        # own bounds (ratios up to 10) instead of the [0, 1] clip of the normalized observations.
+        self.critic_extra_dim = len(getattr(self.env, "CRITIC_EXTRA_NAMES", ()) or ())
+        state_high = np.full(self.state_dim, obs_high, dtype=np.float32)
+        state_low = np.full(self.state_dim, obs_low, dtype=np.float32)
+        if self.critic_extra_dim:
+            state_high[-self.critic_extra_dim:] = np.asarray(
+                self.env.state_space.high, dtype=np.float32).reshape(-1)[-self.critic_extra_dim:]
+            state_low[-self.critic_extra_dim:] = np.asarray(
+                self.env.state_space.low, dtype=np.float32).reshape(-1)[-self.critic_extra_dim:]
         self.ctde_share_observation_space = [
-            spaces.Box(low=obs_low, high=obs_high, shape=(self.state_dim,), dtype=np.float32)
+            spaces.Box(low=state_low, high=state_high, dtype=np.float32)
             for _ in self.agents
         ]
         self.padded_share_observation_space = [
@@ -7823,7 +7955,11 @@ class CityLearnV3BackendAdapter:
         ]
 
         from citylearn.v3.action_grid import ActionGrid
-        self.action_grid = ActionGrid([self._act_spaces[agent] for agent in self.agents])
+        # SPEC-016 D-V6-66: the action names select the uneven BESS levels (BESS_LEVELS); without them the
+        # adapter's grid kept evenly spaced BESS levels while MARLlib's (marllib_env.py) used the uneven ones.
+        self.action_grid = ActionGrid([self._act_spaces[agent] for agent in self.agents],
+                                      [list(self.action_names_by_agent[agent]) for agent in self.agents])
+        self._check_bess_levels()
         self.discrete_action_table, self.discrete_action_metadata = build_discrete_action_table(
             action_bins=self.action_bins,
             action_dim=self.max_action_dim,
@@ -8194,10 +8330,17 @@ class CityLearnV3BackendAdapter:
         core_env = self._core_env()
         source_env = objective_env if attribute_name == "observation_names" else core_env
         all_names = getattr(source_env, attribute_name, []) or getattr(core_env, attribute_name, []) or []
+        # WP-ALG (Dec-POMDP audit 2026-12-04): the agent's observation is the Dec-POMDP vector (chargers aggregated,
+        # bill fields appended); its names come from CityLearnDecPOMDPEnv.observation_names(agent), not from the raw
+        # per-socket CityLearn names cut to the aggregated size (which left the 3 bill fields unnamed).
+        dec_pomdp_names = getattr(self.env, "observation_names", None)
         output: Dict[str, List[str]] = {}
 
         for index, agent in enumerate(self.agents):
-            names = list(all_names[index]) if index < len(all_names) else []
+            if attribute_name == "observation_names" and callable(dec_pomdp_names):
+                names = list(dec_pomdp_names(agent))
+            else:
+                names = list(all_names[index]) if index < len(all_names) else []
             dimension = int(dimensions.get(agent, len(names)))
 
             if len(names) < dimension:
@@ -8226,7 +8369,12 @@ class CityLearnV3BackendAdapter:
 
         if self.normalize_observations:
             state = np.nan_to_num(state, nan=0.0, posinf=1.0, neginf=0.0)
-            state = np.clip(state, 0.0, 1.0)
+            # WP-ALG item 5: the critic-only extras keep their bounds (a day peak above the no-control mean is > 1).
+            space = self.ctde_share_observation_space[0] if getattr(self, "ctde_share_observation_space", None) else None
+            if space is not None and space.shape == state.shape:
+                state = np.clip(state, space.low, space.high)
+            else:
+                state = np.clip(state, 0.0, 1.0)
 
         return state.astype(np.float32)
 
@@ -8310,14 +8458,77 @@ class CityLearnV3BackendAdapter:
         index = self._discrete_index(action) % self.n_discrete_actions
         return self._continuous_action_for_agent(agent, self.discrete_action_table[index])
 
+    # D-M3-33(2): BESS levels -1/-0.25/0/0.25/1 (D-V6-66) need a [-1, 1] channel; no silent fallback.
+    def _check_bess_levels(self) -> None:
+        """WP-ALG audit B7: the uneven BESS levels (D-V6-66) apply only to a [-1, 1] BESS channel; for any other range
+        ActionGrid falls back to evenly spaced levels without a word. A grid run refuses that silent change.
+
+        With a uniform policy output over [-1, 1] and nearest-level rounding, the BESS levels -1, -0.25, 0, 0.25 and 1
+        (midpoints -0.625, -0.125, 0.125, 0.625) receive 18.75 %, 25 %, 12.5 %, 25 % and 18.75 % of the range; the
+        evenly spaced channels 12.5 %, 25 %, 25 %, 25 % and 12.5 %.
+        """
+        from citylearn.v3.action_grid import BESS_ACTION_NAME
+        uses_grid = bool(getattr(self, "action_grid_round", False)) or self.discrete_action_mode == "grid"
+        if not uses_grid:
+            return
+        for agent in self.agents:
+            space = cast(spaces.Box, self._act_spaces[agent])
+            low = np.asarray(space.low, dtype=np.float64).reshape(-1)
+            high = np.asarray(space.high, dtype=np.float64).reshape(-1)
+            for index, name in enumerate(self.action_names_by_agent[agent]):
+                if name == BESS_ACTION_NAME and not (np.isclose(low[index], -1.0) and np.isclose(high[index], 1.0)):
+                    raise ValueError(
+                        f"{agent}: the BESS channel spans [{low[index]}, {high[index]}], not [-1, 1]; ActionGrid would "
+                        "use evenly spaced levels instead of BESS_LEVELS (SPEC-016 D-V6-66)")
+
+    # D-M3-33(1): a' = low + (clip(a)+1)/2*(high-low) before the grid.
+    def policy_action_to_env(self, agent: str, action: Sequence[float] | np.ndarray) -> np.ndarray:
+        """WP-ALG (Dec-POMDP audit 2026-12-04): map a [-1, 1] policy output onto each channel's real bounds.
+
+        HAPPO and MATD3 act in the declared continuous_action_space [-1, 1]; an equipment whose range is [0, 1]
+        (air conditioning, motorcycle and mototaxi sockets) used to be clipped, so half of the policy range fell
+        on level 0 while MAAC samples its 5 levels uniformly. a' = low + (a + 1) / 2 (high - low), then the grid.
+        """
+        dim = self.action_dims[agent]
+        space = cast(spaces.Box, self._act_spaces[agent])
+        low = np.asarray(space.low, dtype=np.float64).reshape(-1)
+        high = np.asarray(space.high, dtype=np.float64).reshape(-1)
+        unit = np.clip(np.asarray(action, dtype=np.float64).reshape(-1)[:dim], -1.0, 1.0)
+        return (low + (unit + 1.0) * 0.5 * (high - low)).astype(np.float32)
+
     def step_continuous(self, actions: Sequence[Sequence[float]]):
+        action_dict = {
+            agent: self._continuous_action_for_agent(agent, self.policy_action_to_env(agent, actions[i]))
+            for i, agent in enumerate(self.agents)
+        }
+        # WP-ALG item 2: the trace keeps the requested action (policy output in the channel's units) beside the one
+        # sent to the simulator (after the grid and the bounds); CityLearnDecPOMDPEnv does not expose the action
+        # finally applied after the charger, thermostat and SOC limits.
+        self._last_requested_actions = {agent: value.copy() for agent, value in action_dict.items()}
+        if self.action_grid_round:              # D-M3-7: HAPPO and MATD3 act on the same levels
+            action_dict = {agent: self.action_grid.round(self._agent_index_map[agent], value).astype(np.float32)
+                           for agent, value in action_dict.items()}
+        self._remember_sent_actions(action_dict)
+        return self._step(action_dict)
+
+    # SPEC-015 D-M3-42: actions already in each channel's units (RBC, no-storage reference, trace replay).
+    def step_env_units(self, actions: Sequence[Sequence[float]]):
+        """Step actions given in each channel's own units, without the [-1, 1] policy rescale of D-M3-33(1).
+
+        For the reference controllers (uc3m policy_inference RbcPolicy and NoStorageReferencePolicy: the as-billed
+        air conditioning is a fraction in [0, 1], an idle socket is 0) and for replays of the sent action columns.
+        Exactly what step_continuous did before the rescale (HEAD 32a2c989, CityLearn 15e105a0): clip to the channel
+        bounds, the grid if action_grid_round is on, then _step. step_continuous stays the path of HAPPO and MATD3.
+        """
         action_dict = {
             agent: self._continuous_action_for_agent(agent, actions[i])
             for i, agent in enumerate(self.agents)
         }
-        if self.action_grid_round:              # D-M3-7: HAPPO and MATD3 act on the same levels
+        self._last_requested_actions = {agent: value.copy() for agent, value in action_dict.items()}
+        if self.action_grid_round:              # D-M3-7
             action_dict = {agent: self.action_grid.round(self._agent_index_map[agent], value).astype(np.float32)
                            for agent, value in action_dict.items()}
+        self._remember_sent_actions(action_dict)
         return self._step(action_dict)
 
     def step_discrete(self, actions: Sequence[object]):
@@ -8325,7 +8536,15 @@ class CityLearnV3BackendAdapter:
             agent: self.discrete_to_continuous(agent, actions[i])
             for i, agent in enumerate(self.agents)
         }
+        self._last_requested_actions = {agent: np.asarray(value).copy() for agent, value in action_dict.items()}
+        self._remember_sent_actions(action_dict)
         return self._step(action_dict)
+
+    def _remember_sent_actions(self, action_dict: Mapping[str, np.ndarray]) -> None:
+        """SPEC-015 D-M3-42 (audit M4): a copy of the actions the environment receives at this step, kept just
+        before _step so the trace reads what CityLearnDecPOMDPEnv.step gets (after the clip and the grid)."""
+        self._last_sent_actions = {agent: np.asarray(value, dtype=np.float32).copy()
+                                   for agent, value in action_dict.items()}
 
     def _step(self, action_dict: Mapping[str, np.ndarray]):
         self._clear_current_step_device_consumption()
@@ -8422,7 +8641,16 @@ class CityLearnV3BackendAdapter:
         }
         return metrics
 
-    def _named_action_values(self, agent: str, action: np.ndarray) -> Dict[str, Any]:
+    # D-M3-33(3): applied__* trace from CityLearnDecPOMDPEnv.applied_actions.
+    def _applied_action(self, agent: str, infos) -> Optional[np.ndarray]:
+        """The applied action of the last step: from the step infos, else from the Dec-POMDP env (None if neither)."""
+        info = infos.get(agent, {}) if isinstance(infos, Mapping) else {}
+        applied = info.get("applied_action") if isinstance(info, Mapping) else None
+        if applied is None and hasattr(self.env, "applied_actions"):
+            applied = self.env.applied_actions(agent)
+        return None if applied is None else np.asarray(applied, dtype=float).reshape(-1)
+
+    def _named_action_values(self, agent: str, action: np.ndarray, prefix: str = "action") -> Dict[str, Any]:
         output: Dict[str, Any] = {}
 
         for index, value in enumerate(action):
@@ -8430,7 +8658,7 @@ class CityLearnV3BackendAdapter:
                 continue
 
             name = self.action_names_by_agent[agent][index]
-            column = f"action__{_slug_name(name)}"
+            column = f"{prefix}__{_slug_name(name)}"
             if column in output:
                 column = f"{column}_{index}"
             output[column] = _as_float(value)
@@ -8553,6 +8781,16 @@ class CityLearnV3BackendAdapter:
 
                 if self.trace_detail == "full":
                     row.update(self._named_action_values(agent, action))
+                    requested = (getattr(self, "_last_requested_actions", None) or {}).get(agent)
+                    if requested is not None:
+                        row.update(self._named_action_values(
+                            agent, np.asarray(requested, dtype=float).reshape(-1), prefix="requested"))
+                    # WP-ENV 2026-12-04: the action the building really applied after the SOC, charger, nominal power
+                    # and thermostat limits (CityLearnDecPOMDPEnv.applied_actions, infos[agent]["applied_action"]),
+                    # in action_names order, in [-1, 1], NaN for equipment without a power scale.
+                    applied = self._applied_action(agent, infos)
+                    if applied is not None:
+                        row.update(self._named_action_values(agent, applied, prefix="applied"))
                     row.update(self._selected_observation_values(agent, observation))
 
                     for idx, value in enumerate(action[: self.max_action_dim]):
@@ -8900,8 +9138,11 @@ class CityLearnHARLEnv:
     def step(self, actions):
         observations, rewards, dones, infos = self.adapter.step_continuous(actions)
         obs = self.adapter.padded_observations(observations)
+        # WP-ALG item 3: HARL's use_proper_time_limits (happo.yaml train) reads bad_transition; without it the end
+        # of the split was a terminal state with no bootstrap.
+        truncated = time_limit_truncations(dones)
         info_list = [
-            {"agent": agent, **dict(infos.get(agent, {}))}
+            {"agent": agent, **dict(infos.get(agent, {})), "bad_transition": bool(truncated.get(agent, False))}
             for agent in self.adapter.agents
         ]
         return (
@@ -8966,7 +9207,9 @@ class CityLearnMAACVecEnv:
             [[bool(dones[agent]) for agent in self.adapter.agents]],
             dtype=bool,
         )
-        return obs, reward_array, done_array, [{"citylearn_infos": infos}]
+        # WP-ALG item 3: the learner stores the end of the split as a time limit (terminal_flags).
+        truncated = all(time_limit_truncations(dones).values()) and bool(done_array.all())
+        return obs, reward_array, done_array, [{"citylearn_infos": infos, "bad_transition": truncated}]
 
     def close(self):
         self.adapter.close()
@@ -8981,8 +9224,14 @@ class CityLearnOffPolicyVecEnv:
         self.num_agents = self.adapter.n_agents
         self.n_agents = self.adapter.n_agents
         self.observation_space = self.adapter.continuous_observation_space
-        self.share_observation_space = self.adapter.padded_share_observation_space
+        # WP-ALG item 5: the centralized critic reads the Dec-POMDP state() (as HAPPO's EP state), with its
+        # critic-only day accumulators, instead of the runner's concatenation of the padded observations.
+        self.share_observation_space = self.adapter.ctde_share_observation_space
         self.action_space = self.adapter.continuous_action_space
+
+    def share_observation(self) -> np.ndarray:
+        """[threads, state_dim] critic state of the current step (read by the off-policy MPE runner)."""
+        return np.asarray([self.adapter.ctde_state()], dtype=np.float32)
 
     def reset(self):
         return np.asarray([self.adapter.reset()], dtype=np.float32)
@@ -8998,7 +9247,9 @@ class CityLearnOffPolicyVecEnv:
             [[bool(dones[agent]) for agent in self.adapter.agents]],
             dtype=bool,
         )
-        return obs, reward_array, done_array, [{"citylearn_infos": infos}]
+        # WP-ALG item 3: the learner stores the end of the split as a time limit (terminal_flags).
+        truncated = all(time_limit_truncations(dones).values()) and bool(done_array.all())
+        return obs, reward_array, done_array, [{"citylearn_infos": infos, "bad_transition": truncated}]
 
     def close(self):
         self.adapter.close()

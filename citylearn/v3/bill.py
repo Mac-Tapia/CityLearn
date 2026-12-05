@@ -1,12 +1,20 @@
 # Decisions implemented here (governance/decision_traceability.yaml):
 #   D-V6-50: cost axis in thirds with the bill demand charge
+#   D-V6-69: the exported energy is paid the export price (generation component), never the purchase price
 """Bill state of each building for the v3 reward and observations (SPEC-016 D-V6-8, FR-016.7 and FR-016.10).
 
 The dataset ships one ``bill_tariff_Building_<b>.csv`` per building (columns ``energy_usd_kwh``,
 ``demand_usd_kw_month``, ``peak_block``), referenced from the schema as ``buildings.<key>.bill_tariff`` and
 aligned row by row with the simulation time step. The hourly bill is
 
-    cost(t) = P(t) x energy rate + demand rate x max(0, P(t) - peak of the month so far in the block)
+    cost(t) = E(t) x energy rate                                  when E(t) >= 0 (import)
+            + E(t) x export price                                 when E(t) < 0 (export, D-V6-69)
+            + demand rate x max(0, P(t) - peak of the month so far in the block),
+    E(t) = net energy of the step, P(t) in kW = E(t) / (seconds_per_time_step / 3600) (SPEC-017)
+
+The export price is the column ``electricity_export_pricing`` of the building's pricing CSV (owner, 2026-12-04:
+the generation component, Osinergmin PEMP of Electro Oriente MT; citylearn.v3.export_tariff). ``energy_cost``
+below is the energy part of the formula, the same settlement as the building cost series and the reward.
 
 (``uc3m.application.dataset.bill_tariff.incremental_bill_cost`` is the oracle). This module keeps the peak of the
 month in the 18:00-23:00 block for every building, in one place: the reward reads it to price the demand charge
@@ -152,6 +160,12 @@ class BillTracker:
             high = self.bounds(index, False)
             values = [min(max(v/max(h, 1e-9), 0.0), 1.0) for v, h in zip(values, high)]
         return values
+
+
+def energy_cost(net_kwh, import_price, export_price):
+    """Energy part of the hourly bill (D-V6-69): import at the energy rate, export at the export price."""
+    from citylearn.v3.export_tariff import settle
+    return settle(net_kwh, import_price, export_price)
 
 
 def tracker_for(env) -> Optional[BillTracker]:

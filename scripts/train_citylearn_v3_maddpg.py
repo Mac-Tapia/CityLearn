@@ -16,6 +16,7 @@ import numpy as np
 import torch
 
 from citylearn_v3_training_common import (
+    critic_input_description,
     CityLearnOffPolicyVecEnv,
     FiniteTensorBoardWriter,
     add_common_citylearn_args,
@@ -44,8 +45,9 @@ def parse_args():
     parser.add_argument("--hidden-size", default=256, type=int)
     parser.add_argument("--lr", default=3.0e-4, type=float)
     parser.add_argument("--max-grad-norm", default=1.0, type=float)
-    parser.add_argument("--gamma", default=0.9999, type=float,
-                        help="Discount factor. Use 0.9999 for year-long (8760-step) episodes.")
+    parser.add_argument("--gamma", default=0.99, type=float,
+                        help="Discount factor; default 0.99, the authors' value and the lowest of the campaign grid "
+                             "(configs/algorithms/native.yaml hyperparameter_grid gamma [0.99, 0.999]; WP-ALG 2026-12-04).")
     # MADDPG updates actor at every training step (no policy delay unlike MATD3)
     parser.add_argument("--train-interval", default=1, type=int)
     parser.add_argument("--num-random-episodes", default=1, type=int)
@@ -216,7 +218,8 @@ def main() -> int:
         "cuda": all_args.cuda,
         "gpu_runtime": gpu_runtime,
         "algorithm_family": "MADRL_BASELINE",
-        "ctde_share_observation": "padded_joint_observation",
+        # WP-ALG audit M2: CityLearnOffPolicyVecEnv gives the critic CityLearnDecPOMDPEnv.state() (share_observation).
+        **critic_input_description(env.adapter),
         "reward_function": "CityLearnV3MADRLRewardFunction",
         "reward_profile": "MADDPG",
         "reward_metadata": env.adapter.reward_metadata,

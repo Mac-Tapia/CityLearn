@@ -24,6 +24,7 @@ import hashlib
 import io
 import json
 import os
+import sys
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
@@ -262,12 +263,192 @@ def clear_episode_checkpoints(output_dir: Path) -> None:
     root = resume_root(output_dir)
     if not root.is_dir():
         return
+    # WP-ALG item 7 (2026-12-04): the manifest goes first. Removed last (as before), a cut in the middle left a
+    # manifest naming state files already deleted; without it the leftovers are never read as a checkpoint.
+    manifest = root/MANIFEST
+    if manifest.is_file():
+        manifest.unlink()
     for path in sorted(root.rglob('*'), reverse=True):
         if path.is_file():
             path.unlink()
         elif path.is_dir():
             path.rmdir()
     root.rmdir()
+
+
+# ---- identity of the run a checkpoint belongs to (WP-ALG audit A1, 2026-12-04) -------------------------------------
+# A resume must continue the SAME run: the same launcher arguments, the same code of the learner and of the environment
+# and the same dataset. The three launchers store both fingerprints in their counters and verify them before loading
+# anything; a checkpoint without them (written before this check) cannot be verified and is refused.
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+# Arguments that may differ between the cut session and its resume without changing the trajectory.
+FINGERPRINT_EXCLUDED = ('resume', 'resume_exact', 'output_dir', 'lightweight_resume_preload',
+                        'live_heartbeat_seconds', 'torch_threads')
+_SCRIPTS = 'CityLearn/scripts'
+# Code that defines the trajectory, by group (repository-relative globs; __pycache__ is never read).
+# WP-ALG audit M-1 (2026-12-04): the environment group also reads CityLearn's YAML settings; uc3m_env holds the modules
+# native_entrypoint.main installs around the launcher (frozen observation bounds of fresh_observations with the
+# NormalizerSpec of dataset/splits, the recorded tariff of citylearn/tariff with the scenario catalog loader of
+# application/configuration and the domain types it builds); HAPPO also reads HARL's vector-env wrappers and __init__.
+CODE_GROUPS: Dict[str, Dict[str, Tuple[str, ...]]] = {
+    'common': {'glue': (f'{_SCRIPTS}/citylearn_v3_training_common.py', f'{_SCRIPTS}/episode_resume.py',
+                        f'{_SCRIPTS}/checkpoint_state.py'),
+               'environment': ('CityLearn/citylearn/**/*.py', 'CityLearn/citylearn/**/*.yaml'),
+               'uc3m_env': ('uc3m/adapters/citylearn/fresh_observations.py', 'uc3m/adapters/citylearn/tariff.py',
+                            'uc3m/application/configuration*.py', 'uc3m/application/dataset/splits.py',
+                            'uc3m/domain/scenarios.py', 'uc3m/domain/objectives.py')},
+    'HAPPO': {'backend': ('external/HARL/harl/algorithms/**/*.py', 'external/HARL/harl/common/**/*.py',
+                          'external/HARL/harl/models/**/*.py', 'external/HARL/harl/runners/**/*.py',
+                          'external/HARL/harl/utils/**/*.py', 'external/HARL/harl/configs/**/*.yaml',
+                          'external/HARL/harl/envs/__init__.py', 'external/HARL/harl/envs/env_wrappers.py',
+                          'external/HARL/harl/__init__.py'),
+              'launcher': (f'{_SCRIPTS}/train_citylearn_v3_happo.py', f'{_SCRIPTS}/happo_exact_resume.py')},
+    'MATD3': {'backend': ('external/off-policy/offpolicy/**/*.py',),
+              'launcher': (f'{_SCRIPTS}/train_citylearn_v3_matd3.py', f'{_SCRIPTS}/matd3_exact_resume.py')},
+    'MAAC': {'backend': ('external/MAAC/**/*.py',),
+             'launcher': (f'{_SCRIPTS}/train_citylearn_v3_maac.py', f'{_SCRIPTS}/maac_exact_resume.py')},
+}
+
+
+# D-M3-35: run fingerprint shared by HAPPO, MATD3 and MAAC.
+def run_fingerprint(args, excluded: Sequence[str] = FINGERPRINT_EXCLUDED) -> Dict[str, str]:
+    """The launcher arguments that define the trajectory (call it before the launcher rewrites any of them)."""
+    return {key: json.dumps(value, sort_keys=True, default=str)
+            for key, value in sorted(vars(args).items()) if key not in excluded}
+
+
+def _digest_files(paths: Sequence[Path], root: Path) -> str:
+    """sha256 over (relative path, bytes) in path order; CRLF is read as LF so a checkout's line endings do not count."""
+    digest = hashlib.sha256()
+    for path in paths:
+        digest.update(path.relative_to(root).as_posix().encode('utf-8') + b'\0')
+        digest.update(path.read_bytes().replace(b'\r\n', b'\n'))
+        digest.update(b'\0')
+    return digest.hexdigest()
+
+
+def _expand(patterns: Sequence[str], root: Path) -> List[Path]:
+    found = set()
+    for pattern in patterns:
+        found.update(p for p in root.glob(pattern) if p.is_file() and '__pycache__' not in p.parts)
+    if not found:
+        raise EpisodeResumeError(f'no file matches {list(patterns)} under {root}: the code fingerprint would be empty')
+    return sorted(found, key=lambda p: p.relative_to(root).as_posix())
+
+
+def default_schema_path() -> Path:
+    """Audit M-2: the schema CityLearnV3BackendAdapter loads when --schema-path is not given (make_citylearn_v3_project_env
+    -> citylearn.dec_pomdp.DEFAULT_17_BUILDING_EV_SCHEMA); read from the library so both never diverge."""
+    try:
+        from citylearn.dec_pomdp import DEFAULT_17_BUILDING_EV_SCHEMA
+    except ImportError:                    # as ensure_project_paths of the training glue does for the adapter
+        sys.path.insert(0, str(REPO_ROOT/'CityLearn'))
+        from citylearn.dec_pomdp import DEFAULT_17_BUILDING_EV_SCHEMA
+    return Path(DEFAULT_17_BUILDING_EV_SCHEMA).resolve()
+
+
+SCENARIO_CATALOG_ENV = 'UC3M_SCENARIO_CATALOG'
+
+
+def _input_file_sha256(label: str, path) -> str:
+    path = Path(path)
+    if not path.is_file():
+        raise EpisodeResumeError(f'{label} {path} does not exist: the run inputs cannot be fingerprinted')
+    return hashlib.sha256(path.read_bytes().replace(b'\r\n', b'\n')).hexdigest()
+
+
+def _active_frozen_normalizer() -> Optional[Dict[str, Any]]:
+    """The NormalizerSpec that uc3m's frozen_observation_limits installed on citylearn.building.Building, if any.
+
+    native_entrypoint receives --normalizer and wraps the in-process launcher in frozen_observation_limits; the launcher
+    itself has no --normalizer, so the bounds actually served to the environment are read from the installed hook.
+    """
+    module = sys.modules.get('citylearn.building')
+    hook = getattr(getattr(module, 'Building', None), 'estimate_observation_space_limits', None)
+    if hook is None or not str(getattr(hook, '__qualname__', '')).startswith('frozen_observation_limits.'):
+        return None
+    import inspect
+    spec = inspect.getclosurevars(hook).nonlocals.get('spec')
+    if not hasattr(spec, 'as_dict'):
+        raise EpisodeResumeError('frozen observation bounds are active but their normalizer cannot be read: the run '
+                                 'inputs cannot be fingerprinted')
+    return spec.as_dict()
+
+
+def input_fingerprint(normalizer=None) -> str:
+    """sha256 of the run inputs outside the split folder, by content (their paths may differ between sessions).
+
+    - ``scenario_catalog``: the file named by UC3M_SCENARIO_CATALOG (axis weights of the reward, tariff policy), or None;
+    - ``normalizer``: the given --normalizer file, else the frozen bounds active in this process, else None.
+    A named file that does not exist fails: an input that cannot be read cannot be verified.
+    """
+    catalog = os.environ.get(SCENARIO_CATALOG_ENV)
+    parts: Dict[str, Any] = {'scenario_catalog': _input_file_sha256('scenario_catalog', catalog) if catalog else None}
+    if normalizer is not None:
+        parts['normalizer'] = {'file_sha256': _input_file_sha256('normalizer', normalizer)}
+    else:
+        active = _active_frozen_normalizer()
+        parts['normalizer'] = None if active is None else {'frozen_bounds_sha256': hashlib.sha256(
+            json.dumps(active, sort_keys=True).encode('utf-8')).hexdigest()}
+    return hashlib.sha256(json.dumps(parts, sort_keys=True).encode('utf-8')).hexdigest()
+
+
+# D-M3-35: code and dataset fingerprint stored in the checkpoint counters.
+def code_fingerprint(algorithm: str, schema_path, *, root: Optional[Path] = None, normalizer=None) -> Dict[str, str]:
+    """sha256 of every code group the algorithm's trajectory depends on, of the run inputs (scenario catalog and
+    normalizer, ``input_fingerprint``) and of its dataset (the schema folder; the adapter's default schema when
+    ``schema_path`` is None, audit M-2)."""
+    root = Path(root or REPO_ROOT)
+    algorithm = str(algorithm).upper()
+    if algorithm not in CODE_GROUPS:
+        raise EpisodeResumeError(f'no code fingerprint is defined for {algorithm}')
+    groups = {**CODE_GROUPS['common'], **CODE_GROUPS[algorithm]}
+    out = {name: _digest_files(_expand(patterns, root), root) for name, patterns in sorted(groups.items())}
+    out['inputs'] = input_fingerprint(normalizer)
+    schema = (default_schema_path() if schema_path in (None, '') else Path(schema_path)).resolve()
+    if not schema.is_file():
+        raise EpisodeResumeError(f'schema {schema} does not exist: the dataset cannot be fingerprinted')
+    data = sorted((p for p in schema.parent.rglob('*') if p.is_file()), key=lambda p: p.relative_to(schema.parent).as_posix())
+    out['dataset'] = _digest_files(data, schema.parent)
+    return out
+
+
+# D-M3-35: refuse a resume with other arguments, code or dataset.
+def verify_fingerprints(checkpoint: Mapping[str, Any], *, run: Mapping[str, str], code: Mapping[str, str]) -> None:
+    """Refuse a resume whose arguments, code or dataset differ from the checkpoint's (names every difference)."""
+    counters = checkpoint.get('counters') or {}
+    stored_run, stored_code = counters.get('fingerprint'), counters.get('code_fingerprint')
+    if not stored_run or not stored_code:
+        raise EpisodeResumeError('the checkpoint has no run or code fingerprint (written before WP-ALG A1): it cannot '
+                                 'be verified as the same run; start a new attempt')
+    changed = sorted(k for k in set(stored_run) | set(run) if stored_run.get(k) != run.get(k))
+    if changed:
+        detail = ', '.join(f'{k}: {stored_run.get(k)} -> {run.get(k)}' for k in changed)
+        raise EpisodeResumeError(f'the resume changes the run arguments {changed} ({detail})')
+    changed = sorted(k for k in set(stored_code) | set(code) if stored_code.get(k) != code.get(k))
+    if changed:
+        raise EpisodeResumeError(f'the code or the dataset changed since the checkpoint: {changed}; an exact resume '
+                                 'would continue a different run')
+
+
+def fingerprint_counters(run: Mapping[str, str], code: Mapping[str, str]) -> Dict[str, Dict[str, str]]:
+    """The counters entries every launcher stores with each episode checkpoint."""
+    return {'fingerprint': dict(run), 'code_fingerprint': dict(code)}
+
+
+# D-M3-35: the heuristic resume cannot replace the exact one.
+def refuse_heuristic_resume_with_providers(resume_plan: Mapping[str, Any]) -> None:
+    """WP-ALG audit M4: the legacy heuristic resume restores weights only (no providers, RNG or replay).
+
+    The campaign entrypoint (uc3m native_entrypoint) registers its observer and supervisor as state providers and
+    passes --no-resume or --resume-exact; if a heuristic resume ever became active under it, the supervision would
+    continue from a state the weights do not match. Fail explicitly instead.
+    """
+    if resume_plan.get('active') and _PROVIDERS:
+        raise EpisodeResumeError(
+            f'the heuristic resume cannot restore the registered state providers {sorted(_PROVIDERS)}; '
+            f'a supervised attempt resumes only with {RESUME_FLAG}')
 
 
 def checkpoint_episode(output_dir: Path) -> Optional[int]:

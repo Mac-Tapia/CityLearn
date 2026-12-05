@@ -1,5 +1,6 @@
 # Decisions implemented here (governance/decision_traceability.yaml):
 #   D-M3-25: uncontrolled_net_series, the whole-split baseline of the reward axis references
+#   D-V6-70: the uncontrolled reference includes unmanaged EV charging (uncontrolled_ev_charging)
 """The uncontrolled reference of one step, the same for the v3 reward and the KPIs (SPEC-015 D-M3-23).
 
 CityLearn's evaluate_v2 compares a DynamicsBuilding against WITHOUT_STORAGE_AND_PARTIAL_LOAD_BUT_WITH_PV: the net
@@ -26,6 +27,113 @@ def _input_power(device, energy: float, temperature: float, heating: bool) -> fl
     return float(np.asarray(value, dtype=float).reshape(-1)[0])
 
 
+def uncontrolled_ev_charging(buildings, electric_vehicles, *, hours: float = None) -> dict:
+    """SPEC-016 D-V6-70 (owner, 2026-12-04): unmanaged EV charging of the loaded episode window, per building.
+
+    Every connected EV charges immediately at the nominal power of its charger from its arrival until it is full
+    or leaves; no V2G. The arrival SOC is endogenous as in the simulation (D-V6-41): the last SOC of the reference
+    run minus the trip energy of the connection row, down to 1 - DoD at most (the rest is unserved trip energy).
+    The step mirrors CityLearn's charger and Battery.charge: on every connected step the stored energy first loses
+    the standby share (StorageDevice.energy_init: stored x (1 - loss_coefficient)), then command = charger power x
+    hours x charger efficiency; battery input = min(command, battery nominal power x hours, capacity - stored);
+    stored += input x sqrt(battery efficiency) up to capacity; grid energy = stored change / sqrt(battery
+    efficiency) / charger efficiency, so the loss is recharged as in the simulation (D-V6-70 finding of 2026-12-04:
+    a dataset written before D-V6-71 carries CityLearn's random loss_coefficient, 0.0071/h on the trial14 EVs, and a
+    full 98.4 kWh pickup then draws 0.768 kWh per connected hour). Declared simplification: no capacity
+    degradation (about 1e-5 kWh per step on these batteries).
+
+    Returns {building name: {'grid_kwh', 'delivered_kwh', 'served_trip_kwh', 'unserved_trip_kwh',
+    'standby_loss_kwh'}} (arrays of the episode window) and, under the key ``'_fleet'``, {EV name: {'initial_soc',
+    'final_soc', 'capacity_kwh'}}. Fleet energy balance: delivered = served trips + standby loss + stored change.
+    """
+    evs = {ev.name: ev for ev in (electric_vehicles or [])}
+    soc = {name: float(np.clip(getattr(ev.battery, 'initial_soc', 1.0) or 0.0, 0.0, 1.0)) for name, ev in evs.items()}
+    initial = dict(soc)
+    rows = []
+    length = None
+    for building in buildings:
+        h = hours if hours is not None else float(getattr(building, 'seconds_per_time_step', 3600.0))/3600.0
+        for charger in getattr(building, 'electric_vehicle_chargers', None) or []:
+            sim = charger.charger_simulation
+            states = np.asarray(sim.electric_vehicle_charger_state, dtype=float)
+            ids = list(sim.electric_vehicle_id)
+            trips = getattr(sim, 'electric_vehicle_trip_kwh', None)
+            trips = np.zeros(states.size) if trips is None else np.nan_to_num(np.asarray(trips, dtype=float))
+            efficiency = float(charger.get_efficiency(1.0, True))
+            rows.append((building.name, h, charger, states, ids, trips, efficiency))
+            length = states.size if length is None else min(length, states.size)
+    out = {b.name: {k: np.zeros(length or 0) for k in ('grid_kwh', 'delivered_kwh', 'served_trip_kwh',
+                                                      'unserved_trip_kwh', 'standby_loss_kwh')} for b in buildings}
+    events = sorted((int(t), r) for r, row in enumerate(rows) for t in np.flatnonzero(row[3][:length or 0] == 1))
+    last_connected = {}
+    for t, r in events:                       # connected steps only, in time order then building/charger order
+        name, h, charger, states, ids, trips, charger_eff = rows[r]
+        ev_id = ids[t]
+        if not isinstance(ev_id, str) or ev_id not in evs:
+            continue
+        ev = evs[ev_id]
+        battery = ev.battery
+        capacity = float(battery.capacity) or 1.0
+        moved = last_connected.get(ev_id) == t - 1          # connected on another socket one step before
+        last_connected[ev_id] = t
+        if moved:
+            # As the runtime (simulate_unconnected_ev_soc keeps a vehicle that is still connected at t - 1): a
+            # vehicle moved from one socket to another without an hour away makes no trip; its CSV trip row is
+            # ignored, as in the simulation (queue artefact reported 2026-12-04, iquitos_v6_trial14 B17 step 24).
+            pass
+        elif t == 0 or states[t - 1] != 1 or ids[t - 1] != ev_id:         # a new connection: the trip first
+            dod = getattr(battery, 'depth_of_discharge', 1.0)
+            dod = 1.0 if dod is None or not np.isfinite(dod) else float(np.clip(dod, 0.0, 1.0))
+            trip = max(float(trips[t]), 0.0)
+            served = min(trip, max(0.0, soc[ev_id] - (1.0 - dod))*capacity)
+            soc[ev_id] -= served/capacity
+            out[name]['served_trip_kwh'][t] += served
+            out[name]['unserved_trip_kwh'][t] += trip - served
+        power = float(charger.max_charging_power or 0.0)
+        battery_power = float(battery.nominal_power or power)
+        loss = float(getattr(battery, 'loss_coefficient', 0.0) or 0.0)
+        stored = max(0.0, soc[ev_id]*capacity*(1.0 - loss))         # Battery.charge starts from energy_init
+        out[name]['standby_loss_kwh'][t] += soc[ev_id]*capacity - stored
+        command = power*h*charger_eff
+        energy = max(0.0, min(command, battery_power*h, capacity - stored))
+        root = float(battery.efficiency)**0.5
+        new_stored = min(stored + energy*root, capacity)
+        delivered = new_stored - stored
+        soc[ev_id] = new_stored/capacity
+        out[name]['delivered_kwh'][t] += delivered
+        out[name]['grid_kwh'][t] += delivered/max(root, 1e-9)/max(charger_eff, 1e-9)
+    out['_fleet'] = {name: {'initial_soc': initial[name], 'final_soc': soc[name],
+                            'capacity_kwh': float(evs[name].battery.capacity)} for name in evs}
+    return out
+
+
+def attach_uncontrolled_ev_charging(env) -> dict:
+    """Compute :func:`uncontrolled_ev_charging` for the loaded window of ``env`` and cache each building's grid
+    series as ``building._uncontrolled_ev_charging_kwh`` (read by uncontrolled_net_kwh, uncontrolled_net_series and
+    the KPI baseline ``net_electricity_consumption_without_storage``). Recomputed when the window changes."""
+    core = getattr(env, 'unwrapped', env)
+    buildings = list(getattr(core, 'buildings', []) or [])
+    tracker = getattr(core, 'episode_tracker', None)
+    key = (getattr(tracker, 'episode_start_time_step', None), getattr(tracker, 'episode_end_time_step', None))
+    if buildings and getattr(buildings[0], '_uncontrolled_ev_key', None) == key:
+        return getattr(core, '_uncontrolled_ev_charging', {})
+    result = uncontrolled_ev_charging(buildings, getattr(core, 'electric_vehicles', []))
+    for building in buildings:
+        building._uncontrolled_ev_charging_kwh = result[building.name]['grid_kwh']
+        building._uncontrolled_ev_key = key
+    core._uncontrolled_ev_charging = result
+    return result
+
+
+def _ev_reference(building, t: int = None):
+    series = getattr(building, '_uncontrolled_ev_charging_kwh', None)
+    if series is None:
+        return 0.0 if t is not None else None
+    if t is None:
+        return series
+    return float(series[t]) if 0 <= t < len(series) else 0.0
+
+
 def uncontrolled_net_kwh(building, t: int) -> float:
     """evaluate_v2's baseline net consumption of ``building`` at step ``t`` (kWh)."""
     from citylearn.building import DynamicsBuilding
@@ -37,26 +145,26 @@ def uncontrolled_net_kwh(building, t: int) -> float:
         + _input_power(building.dhw_device, float(building.dhw_storage.energy_balance[t]), temperature, True)
         + float(building.electrical_storage_electricity_consumption[t])
         + float(building.chargers_electricity_consumption[t]))
-    baseline = net - storage
+    baseline = net - storage + _ev_reference(building, t)     # D-V6-70: unmanaged EV charging
     if isinstance(building, DynamicsBuilding):
         sim = building.energy_simulation
         cooling = float(sim.cooling_demand_without_control[t]) - float(sim.cooling_demand[t])
         heating = float(sim.heating_demand_without_control[t]) - float(sim.heating_demand[t])
         baseline += _input_power(building.cooling_device, cooling, temperature, False)
-        heater = building.heating_device
-        from citylearn.energy_model import HeatPump
-        baseline += _input_power(heater if isinstance(heater, HeatPump) else building.dhw_device, heating,
-                                 temperature, True)
+        # Audit 2026-12-04: the heating difference is met by the heating device, as in uncontrolled_net_series
+        # (it used the DHW device whenever the heater was not a heat pump).
+        baseline += _input_power(building.heating_device, heating, temperature, True)
     return baseline
 
 
-def uncontrolled_net_series(building) -> np.ndarray:
+def uncontrolled_net_series(building, ev_charging_kwh=None) -> np.ndarray:
     """The loaded split's series of :func:`uncontrolled_net_kwh`, read from the input data before any step.
 
     SPEC-015 D-M3-25: the v3 reward normalizes each axis by its magnitude in this uncontrolled run, so the series
     must be known when the environment is built. Without storage, charger or partial-load flexibility the baseline is
     the base load plus the device input power that meets the uncontrolled cooling, heating and hot-water demands,
-    minus the PV generation (net billing, CityLearn sign convention).
+    minus the PV generation (net billing, CityLearn sign convention), plus the unmanaged EV charging (D-V6-70:
+    ``ev_charging_kwh`` or the series cached by :func:`attach_uncontrolled_ev_charging`).
     """
     from citylearn.building import DynamicsBuilding
     from citylearn.energy_model import HeatPump
@@ -81,4 +189,15 @@ def uncontrolled_net_series(building) -> np.ndarray:
             + power(building.cooling_device, cooling, False)
             + power(building.heating_device, heating, True)
             + power(building.dhw_device, sim.dhw_demand, True)
-            - solar)
+            - solar
+            + _ev_series(building, ev_charging_kwh, np.asarray(sim.non_shiftable_load).size))
+
+
+def _ev_series(building, ev_charging_kwh, length: int) -> np.ndarray:
+    series = ev_charging_kwh if ev_charging_kwh is not None else _ev_reference(building)
+    if series is None:
+        return np.zeros(length)
+    series = np.asarray(series, dtype=float).reshape(-1)
+    out = np.zeros(length)
+    out[:min(length, series.size)] = series[:length]
+    return out

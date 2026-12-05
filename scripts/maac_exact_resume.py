@@ -31,6 +31,8 @@ from typing import Any, Dict, List, Mapping, Optional, Sequence
 
 import numpy as np
 
+import episode_resume
+
 FIELDS = ("obs", "acs", "rews", "next_obs", "dones")
 _BUFFER_ATTRS = {"obs": "obs_buffs", "acs": "ac_buffs", "rews": "rew_buffs",
                  "next_obs": "next_obs_buffs", "dones": "done_buffs"}
@@ -38,6 +40,21 @@ _BUFFER_ATTRS = {"obs": "obs_buffs", "acs": "ac_buffs", "rews": "rew_buffs",
 
 class MAACExactResumeError(RuntimeError):
     """The stored MAAC state cannot reproduce the uninterrupted run."""
+
+
+def load_checkpoint(output_dir, *, run, code):
+    """The verified checkpoint of an interrupted MAAC attempt (WP-ALG audit A1).
+
+    ``run`` is ``episode_resume.run_fingerprint(args)`` taken before the launcher rewrites any argument and ``code``
+    ``episode_resume.code_fingerprint('MAAC', schema_path)``: a resume with other arguments, other learner or
+    environment code or another dataset is refused before anything is built.
+    """
+    checkpoint = episode_resume.load_episode_checkpoint(output_dir, algorithm='MAAC')
+    if checkpoint is None:
+        raise episode_resume.EpisodeResumeError(
+            f'{episode_resume.RESUME_FLAG} requires {episode_resume.resume_root(output_dir)}/{episode_resume.MANIFEST}')
+    episode_resume.verify_fingerprints(checkpoint, run=run, code=code)
+    return checkpoint
 
 
 def model_modules(model) -> Dict[str, Any]:

@@ -308,21 +308,16 @@ def test_daily_and_monthly_kpis_use_time_aware_windows(seconds_per_time_step: in
         daily_steps = max(1, int(round((24 * 3600) / seconds_per_time_step)))
         monthly_steps = max(1, int(round((730 * 3600) / seconds_per_time_step)))
 
-        dlf_daily_c = CostFunction.one_minus_load_factor(env.net_electricity_consumption, window=daily_steps)[-1]
-        dlf_daily_b = CostFunction.one_minus_load_factor(
-            getattr(env, f"net_electricity_consumption{baseline.value}"),
-            window=daily_steps,
-        )[-1]
-        dlf_monthly_c = CostFunction.one_minus_load_factor(env.net_electricity_consumption, window=monthly_steps)[-1]
-        dlf_monthly_b = CostFunction.one_minus_load_factor(
-            getattr(env, f"net_electricity_consumption{baseline.value}"),
-            window=monthly_steps,
-        )[-1]
-        peak_daily_c = CostFunction.peak(env.net_electricity_consumption, window=daily_steps)[-1]
-        peak_daily_b = CostFunction.peak(
-            getattr(env, f"net_electricity_consumption{baseline.value}"),
-            window=daily_steps,
-        )[-1]
+        # SPEC-016 D-V6-64 (2026-12-04): the fork's district flexibility KPIs use |P| (bidirectional power), the
+        # definition of the v3 reward; upstream CityLearn v2 used signed P.
+        net_c = np.abs(np.asarray(env.net_electricity_consumption, dtype=float))
+        net_b = np.abs(np.asarray(getattr(env, f"net_electricity_consumption{baseline.value}"), dtype=float))
+        dlf_daily_c = CostFunction.one_minus_load_factor(net_c, window=daily_steps)[-1]
+        dlf_daily_b = CostFunction.one_minus_load_factor(net_b, window=daily_steps)[-1]
+        dlf_monthly_c = CostFunction.one_minus_load_factor(net_c, window=monthly_steps)[-1]
+        dlf_monthly_b = CostFunction.one_minus_load_factor(net_b, window=monthly_steps)[-1]
+        peak_daily_c = CostFunction.peak(net_c, window=daily_steps)[-1]
+        peak_daily_b = CostFunction.peak(net_b, window=daily_steps)[-1]
 
         def safe_div(c, b):
             if b == 0.0:

@@ -36,7 +36,6 @@ Judged unnecessary, with the reason:
 from __future__ import annotations
 
 import copy
-import json
 from pathlib import Path
 from typing import Any, Dict, List, Mapping, Optional
 
@@ -56,28 +55,55 @@ ADAPTER_STATE = (
     '_episode_reward_mean_counts', '_total_reward_sum', '_total_reward_mean_sum',
     '_total_reward_count', '_total_reward_mean_count',
 )
-# Arguments that may differ between the cut session and its resume without changing the trajectory.
-FINGERPRINT_EXCLUDED = ('resume', 'resume_exact', 'output_dir', 'lightweight_resume_preload',
-                        'live_heartbeat_seconds', 'torch_threads')
+# WP-ALG audit A1 (2026-12-04): the run and code fingerprints are shared by the three launchers (episode_resume).
+run_fingerprint = episode_resume.run_fingerprint
+# WP-ALG audit B4: a smoke run may reduce the fragments to the largest divisor of its short episode only when asked.
+SMOKE_FRAGMENTS_ENV = 'MADRL_SMOKE_ALLOW_FRAGMENT_REDUCTION'
 
 
-def run_fingerprint(args) -> Dict[str, str]:
-    """The launcher arguments that define the trajectory; a resume must use the same ones."""
-    return {key: json.dumps(value, sort_keys=True, default=str)
-            for key, value in sorted(vars(args).items()) if key not in FINGERPRINT_EXCLUDED}
+# D-M3-31: 12 fragments of 730 steps; strict unless an explicit smoke reduction.
+def effective_fragments(episode_time_steps: int, requested: int, *, allow_reduction: bool = False) -> int:
+    """The fragments a run uses: the requested ones, which must tile the episode (8760 / 12 = 730 in the campaign).
+
+    A smoke run with a short episode (e.g. 40 steps) may use the largest divisor not above the request, but only with
+    ``allow_reduction`` (launcher flag --smoke-allow-fragment-reduction or the MADRL_SMOKE_ALLOW_FRAGMENT_REDUCTION
+    environment variable); otherwise a request that does not divide the episode fails instead of changing silently.
+    """
+    episode_time_steps, requested = max(1, int(episode_time_steps)), max(1, int(requested))
+    if episode_time_steps % requested == 0:
+        return requested
+    if not allow_reduction:
+        raise ValueError(f'--rollout-fragments-per-episode {requested} does not divide the {episode_time_steps}-step '
+                         'episode (a smoke run may pass --smoke-allow-fragment-reduction)')
+    return max(f for f in range(1, min(requested, episode_time_steps) + 1) if episode_time_steps % f == 0)
 
 
-def load_checkpoint(output_dir: Path, args) -> Dict[str, Any]:
-    """The verified checkpoint of an interrupted attempt; missing or foreign state fails closed."""
+def rollout_length(episode_time_steps: int, fragments: int) -> int:
+    """WP-ALG item 4: HARL rollout length of one PPO iteration when an episode is split in ``fragments``.
+
+    The fragments must tile the episode exactly, so every episode boundary is an iteration boundary (where the
+    exact-resume checkpoint is taken) and HARL's episode count stays a whole number of environment episodes.
+    """
+    episode_time_steps, fragments = int(episode_time_steps), int(fragments)
+    if fragments < 1 or episode_time_steps % fragments:
+        raise ValueError(f'--rollout-fragments-per-episode {fragments} must divide the {episode_time_steps}-step '
+                         'episode')
+    return episode_time_steps // fragments
+
+
+def load_checkpoint(output_dir: Path, args, *, run: Optional[Mapping[str, str]] = None,
+                    code: Optional[Mapping[str, str]] = None) -> Dict[str, Any]:
+    """The verified checkpoint of an interrupted attempt; missing, foreign or changed state fails closed.
+
+    ``run`` defaults to ``run_fingerprint(args)`` and ``code`` to ``code_fingerprint('HAPPO', args.schema_path)``.
+    """
     checkpoint = episode_resume.load_episode_checkpoint(output_dir, algorithm=ALGORITHM)
     if checkpoint is None:
         raise episode_resume.EpisodeResumeError(
             f'{episode_resume.RESUME_FLAG} given but {episode_resume.resume_root(output_dir)} has no checkpoint')
-    stored = checkpoint['counters'].get('fingerprint') or {}
-    current = run_fingerprint(args)
-    changed = sorted(k for k in set(stored) | set(current) if stored.get(k) != current.get(k))
-    if changed:
-        raise episode_resume.EpisodeResumeError(f'the resume changes the run arguments {changed}')
+    episode_resume.verify_fingerprints(
+        checkpoint, run=run if run is not None else run_fingerprint(args),
+        code=code if code is not None else episode_resume.code_fingerprint(ALGORITHM, args.schema_path))
     episode, target = int(checkpoint['episode']), int(checkpoint['counters']['target_episodes'])
     if episode > target:
         raise episode_resume.EpisodeResumeError(f'checkpoint of episode {episode} beyond the target {target}')
@@ -139,18 +165,26 @@ def modules_of(runner) -> Dict[str, Any]:
 
 
 def install_episode_checkpoints(runner, output_dir: Path, *, start_episode: int, target_episodes: int,
-                                fingerprint: Mapping[str, str]) -> None:
+                                fingerprint: Mapping[str, str], fragments_per_episode: int = 1,
+                                code_fingerprint: Optional[Mapping[str, str]] = None) -> None:
     """Checkpoint after every episode's update (the last call of the HARL episode loop).
 
     ``after_update`` follows that episode's ``train``, its log line and its weight save, and the adapter has
     already flushed the episode's series (done step), so the checkpoint names every artifact of the episode.
+    With ``fragments_per_episode`` F > 1 (WP-ALG item 4) HARL runs F PPO iterations per environment episode;
+    only the F-th ``after_update`` closes an episode and is checkpointed (the rollout slot then carries the
+    reset observation, exactly as with one iteration per episode).
     """
     adapter = single_adapter(runner)
     original = runner.after_update
-    completed = {'episodes': int(start_episode)}
+    completed = {'episodes': int(start_episode), 'fragments': 0}
+    fragments_per_episode = max(1, int(fragments_per_episode))
 
     def after_update_with_checkpoint():
         original()
+        completed['fragments'] += 1
+        if completed['fragments'] % fragments_per_episode:
+            return
         completed['episodes'] += 1
         log_file = getattr(getattr(runner, 'logger', None), 'log_file', None)
         if log_file is not None:
@@ -160,7 +194,8 @@ def install_episode_checkpoints(runner, output_dir: Path, *, start_episode: int,
                 output_dir, algorithm=ALGORITHM, episode=completed['episodes'], modules=modules_of(runner),
                 optimizer_specs=harl_optimizer_specs(runner),
                 counters={'episode': completed['episodes'], 'target_episodes': int(target_episodes),
-                          'fingerprint': dict(fingerprint), 'tracker': _tracker_state(adapter),
+                          'fingerprint': dict(fingerprint), 'code_fingerprint': dict(code_fingerprint or {}),
+                          'tracker': _tracker_state(adapter),
                           'rollout_carry': _carry_state(runner), 'adapter': _adapter_state(adapter)},
                 replay_chunk=None)
         except Exception as exc:  # noqa: BLE001 - keep training (SPEC-015 D-M3-23)
@@ -172,15 +207,16 @@ def install_episode_checkpoints(runner, output_dir: Path, *, start_episode: int,
     runner.after_update = after_update_with_checkpoint
 
 
-def install_exact_resume(runner, checkpoint: Mapping[str, Any]) -> Dict[str, Any]:
+def install_exact_resume(runner, checkpoint: Mapping[str, Any], *, fragments_per_episode: int = 1) -> Dict[str, Any]:
     """Load the weights now; restore environment, rollout slot, optimizers, providers and RNG at warmup.
 
     The runner then runs only the remaining episodes; its learning-rate schedule and logger see the
-    attempt's episode numbers (episode + k of target), as an uninterrupted run would.
+    attempt's iteration numbers (HARL counts PPO iterations: episode x fragments_per_episode), as an
+    uninterrupted run would.
     """
     adapter = single_adapter(runner)
     counters = checkpoint['counters']
-    offset = int(checkpoint['episode'])
+    offset = int(checkpoint['episode'])*max(1, int(fragments_per_episode))
     modules = modules_of(runner)
     stored_modules = checkpoint['modules']
     if set(stored_modules) != set(modules):

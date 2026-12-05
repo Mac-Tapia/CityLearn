@@ -57,6 +57,21 @@ DUMP_REPLAY_ENV = 'MADRL_MATD3_DUMP_REPLAY'
 TEST_BUFFER_FLOOR_ENV = 'MADRL_MATD3_TEST_BUFFER_FLOOR'
 
 
+def load_checkpoint(output_dir, *, run, code):
+    """The verified checkpoint of an interrupted MATD3 attempt (WP-ALG audit A1).
+
+    ``run`` is ``episode_resume.run_fingerprint(args)`` taken before the launcher rewrites any argument and ``code``
+    ``episode_resume.code_fingerprint('MATD3', schema_path)``: a resume with other arguments, other learner or
+    environment code or another dataset is refused before anything is built.
+    """
+    checkpoint = episode_resume.load_episode_checkpoint(output_dir, algorithm='MATD3')
+    if checkpoint is None:
+        raise episode_resume.EpisodeResumeError(
+            f'{episode_resume.RESUME_FLAG} requires {episode_resume.resume_root(output_dir)}/{episode_resume.MANIFEST}')
+    episode_resume.verify_fingerprints(checkpoint, run=run, code=code)
+    return checkpoint
+
+
 def _fields(buffer) -> Sequence[str]:
     return BUFFER_FIELDS + (AVAIL_FIELDS if getattr(buffer, 'use_avail_acts', False) else ())
 

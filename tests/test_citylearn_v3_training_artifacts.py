@@ -260,7 +260,14 @@ def test_citylearn_v3_backend_adapter_normalizes_observations_before_training():
         assert np.nanmin(values) >= 0.0
         assert np.nanmax(values) <= 1.0
         assert all(float(space.low.min()) == 0.0 for space in adapter.continuous_observation_space)
-        assert all(float(space.high.max()) == 1.0 for space in adapter.ctde_share_observation_space)
+        # The centralized state ends with the critic-only day accumulators (SPEC-016 D-V6-64), which keep their
+        # declared bounds (ratios up to 10); every normalized observation before them stays in [0, 1].
+        extra = adapter.critic_extra_dim
+        declared_high = np.asarray(adapter.env.state_space.high, dtype=np.float32).reshape(-1)[-extra:]
+        for space in adapter.ctde_share_observation_space:
+            assert float(space.high[:-extra].max()) == 1.0 if extra else float(space.high.max()) == 1.0
+            if extra:
+                np.testing.assert_array_equal(space.high[-extra:], declared_high)
     finally:
         adapter.close()
 

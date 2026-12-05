@@ -1261,7 +1261,19 @@ class CityLearnEnv(Environment, Env):
         for ev in self.electric_vehicles:
             ev.reset()
 
+        # SPEC-016 D-V6-41/D-V6-70 (finding of 2026-12-04): simulate_unconnected_ev_soc runs after each advance and
+        # looks at the transition t -> t+1, so the transition 0 -> 1 of a new episode was never seen: a vehicle
+        # incoming at row 0 and connected at row 1 kept its SOC and its trip energy vanished (neither served nor
+        # unserved; Building_3 of iquitos_v6_trial14, 6 pickups, 63 kWh in the first hour). With endogenous arrival
+        # it is looked at here too; the official CSV-arrival semantics are left unchanged.
+        if self._runtime_service.endogenous_arrival_soc(self):
+            self.simulate_unconnected_ev_soc()
+
         self.associate_chargers_to_electric_vehicles()
+        # SPEC-016 D-V6-70: unmanaged EV charging of this episode window, the EV part of the uncontrolled reference
+        # (KPI baseline net_electricity_consumption_without_storage and the v3 reward); cached per window.
+        from citylearn.v3.baseline import attach_uncontrolled_ev_charging
+        attach_uncontrolled_ev_charging(self)
 
         # reset reward function (does nothing by default)
         self.reward_function.reset()

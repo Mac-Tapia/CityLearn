@@ -12,7 +12,7 @@
     depth_of_discharge: 1.0
     nominal_power: 1.61
     efficiency: 0.96
-    loss_coefficient: 0.00159817 # (14% of capacity per annum)
+    loss_coefficient: 0.0000159817 # 14 % of capacity per annum = 0.14/8760 per hourly step (was 14/8760 = 0.00159817, 100x too high; audit 2026-12-04)
     capacity_loss_coefficient: null
 'BYD LVS': # https://www.bydbatterybox.com/uploads/downloads/230318_Premium_Datasheet_LVS%20V2.2%20EN-6415367b258dd.pdf
   attributes:

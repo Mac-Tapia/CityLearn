@@ -46,6 +46,18 @@ class ScenarioConfig:
     # KPI focus
     primary_kpi: str  # Which KPI to optimize for
 
+    # Recorded tariff (catalog tariff_policy.mode == 'recorded', configs/scenarios_recorded.yaml): the prices of
+    # each building's CSV are kept untouched (audit 2026-12-04; before, they were flattened to the annual mean
+    # outside uc3m's recorded_tariff context).
+    use_recorded_tariff: bool = False
+
+    # Export tariff (SPEC-016 D-V6-69, owner 2026-12-04; citylearn.v3.export_tariff): the exported kWh is credited at
+    # export_price_ratio x the import price of the step. None keeps the schema's setting, whose default is net
+    # billing at the purchase price (export_tariff.NET_BILLING_SOURCE, a design assumption). A ratio needs its
+    # provenance in export_price_source. An explicit export price series in the pricing CSV is never modified.
+    export_price_ratio: Optional[float] = None
+    export_price_source: Optional[str] = None
+
 
 class ScenarioManager:
     """Manages experimental scenarios"""
@@ -151,6 +163,10 @@ class ScenarioManager:
                 self.current_config,
                 use_time_of_use=definition.tariff_policy.mode == 'tou',
                 use_real_time_pricing=definition.tariff_policy.mode == 'rtp',
+                use_recorded_tariff=definition.tariff_policy.mode == 'recorded',
+                # Optional fields of the catalog tariff policy (uc3m); absent, the schema's export tariff holds.
+                export_price_ratio=getattr(definition.tariff_policy, 'export_price_ratio', None),
+                export_price_source=getattr(definition.tariff_policy, 'export_price_source', None),
                 tariff_multiplier=definition.tariff_policy.multiplier,
                 reward_weights={'flex': weights['flexibility'],
                                 'carbon': weights['co2_emissions'],
@@ -285,10 +301,28 @@ class ScenarioManager:
         
         return None
     
+    def _apply_export_tariff(self, env, config) -> None:
+        """SPEC-016 D-V6-69 (owner 2026-12-04): the scenario's export price ratio, with its provenance, on every building."""
+        ratio = getattr(config, 'export_price_ratio', None)
+        if ratio is None:
+            return
+        from citylearn.v3 import export_tariff
+        source = getattr(config, 'export_price_source', None)
+        if not str(source or '').strip():
+            raise ValueError(f'scenario {self.current_scenario}: export_price_ratio needs export_price_source')
+        for building in getattr(env, 'buildings', []):
+            if getattr(building, '_export_pricing_full', None) is None:
+                export_tariff.configure(building, ratio=ratio, source=f'scenario {self.current_scenario}: {source}')
+
+    def export_tariff_description(self, env) -> List[dict]:
+        """Export tariff in force per building (mode, ratio, provenance)."""
+        from citylearn.v3 import export_tariff
+        return [{'building': b.name, **export_tariff.describe(b)} for b in getattr(env, 'buildings', [])]
+
     def apply_scenario_modifications(self, env) -> None:
         """Apply scenario-specific modifications to CityLearn environment.
 
-        E1 (RTP, multiplier=1.0): Emphasize existing daily price variation (×1.2 amplitude)
+        E1 (RTP, multiplier=1.0): Emphasize existing daily price variation (daily shape 1 ± 0.35)
             so the agent sees a meaningful peak/off-peak signal for load shifting.
         E2 (flat, multiplier=1.0): Replace dynamic pricing with the annual mean price so
             the agent must rely on the carbon intensity signal rather than price arbitrage.
@@ -305,6 +339,11 @@ class ScenarioManager:
 
         config = self.current_config
         modified_count = 0
+        self._apply_export_tariff(env, config)
+        if getattr(config, 'use_recorded_tariff', False):
+            logger.info("Scenario %s: recorded tariffs kept for %d buildings.", self.current_scenario,
+                        len(getattr(env, "buildings", [])))
+            return
 
         for building in getattr(env, "buildings", []):
             pricing = getattr(building, "pricing", None)
@@ -334,8 +373,8 @@ class ScenarioManager:
                 modified = np.full(n, float(np.nanmean(prices)))
             else:
                 # E1 / E3: amplify existing daily variation and apply tariff multiplier.
-                # daily_shape peaks at hour 14 (≈1.35) and troughs at hour 3 (≈0.65),
-                # creating a clear incentive to shift load away from afternoon peaks.
+                # daily_shape = 1 + 0.35 sin(2 pi (h - 3) / 24): 1.35 at hour 9, 0.65 at hour 21 and 1.0 at
+                # hours 3 and 15 (the former comment said peak at 14 and trough at 3, which is false).
                 daily_shape = 1.0 + 0.35 * np.sin(2.0 * np.pi * (hours_of_day - 3) / 24.0)
                 modified = prices * daily_shape * config.tariff_multiplier
 
@@ -382,7 +421,9 @@ class ScenarioManager:
         return {
             "scenario": self.current_scenario,
             "description": self.current_config.description,
-            "tariff": "TOU" if self.current_config.use_time_of_use else ("RTP" if self.current_config.use_real_time_pricing else "FLAT"),
+            "tariff": "RECORDED" if getattr(self.current_config, "use_recorded_tariff", False) else (
+                "TOU" if self.current_config.use_time_of_use
+                else ("RTP" if self.current_config.use_real_time_pricing else "FLAT")),
             "outages_enabled": self.current_config.enable_outages,
             "n_outages": len(self.outage_schedule) if self.current_config.enable_outages else 0,
             "legacy_dr_signals_enabled": self.current_config.enable_dr_signals,

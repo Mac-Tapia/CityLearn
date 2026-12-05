@@ -829,16 +829,21 @@ class CityLearnKPIService:
             if baseline_condition is None else baseline_condition
         )
 
-        ramp_c = CostFunction.ramping(get_net_electricity_consumption(env, env_control_condition))[-1]
-        ramp_b = CostFunction.ramping(get_net_electricity_consumption(env, env_baseline_condition))[-1]
-        dlf_daily_c = CostFunction.one_minus_load_factor(get_net_electricity_consumption(env, env_control_condition), window=daily_steps)[-1]
-        dlf_daily_b = CostFunction.one_minus_load_factor(get_net_electricity_consumption(env, env_baseline_condition), window=daily_steps)[-1]
-        dlf_monthly_c = CostFunction.one_minus_load_factor(get_net_electricity_consumption(env, env_control_condition), window=monthly_steps)[-1]
-        dlf_monthly_b = CostFunction.one_minus_load_factor(get_net_electricity_consumption(env, env_baseline_condition), window=monthly_steps)[-1]
-        peak_daily_c = CostFunction.peak(get_net_electricity_consumption(env, env_control_condition), window=daily_steps)[-1]
-        peak_daily_b = CostFunction.peak(get_net_electricity_consumption(env, env_baseline_condition), window=daily_steps)[-1]
-        peak_all_c = CostFunction.peak(get_net_electricity_consumption(env, env_control_condition), window=env.time_steps)[-1]
-        peak_all_b = CostFunction.peak(get_net_electricity_consumption(env, env_baseline_condition), window=env.time_steps)[-1]
+        # Fork change declared in SPEC-016 D-V6-64 (audit 2026-12-04): the district flexibility KPIs use the
+        # bidirectional power |P| and ramps in both directions (down_ramp=True), the definitions of the v3 reward
+        # (citylearn.v3.reward) and of the thesis KPI catalog; upstream CityLearn v2 used signed P and up-ramps only.
+        net_c = np.abs(np.asarray(get_net_electricity_consumption(env, env_control_condition), dtype=float))
+        net_b = np.abs(np.asarray(get_net_electricity_consumption(env, env_baseline_condition), dtype=float))
+        ramp_c = CostFunction.ramping(get_net_electricity_consumption(env, env_control_condition), down_ramp=True)[-1]
+        ramp_b = CostFunction.ramping(get_net_electricity_consumption(env, env_baseline_condition), down_ramp=True)[-1]
+        dlf_daily_c = CostFunction.one_minus_load_factor(net_c, window=daily_steps)[-1]
+        dlf_daily_b = CostFunction.one_minus_load_factor(net_b, window=daily_steps)[-1]
+        dlf_monthly_c = CostFunction.one_minus_load_factor(net_c, window=monthly_steps)[-1]
+        dlf_monthly_b = CostFunction.one_minus_load_factor(net_b, window=monthly_steps)[-1]
+        peak_daily_c = CostFunction.peak(net_c, window=daily_steps)[-1]
+        peak_daily_b = CostFunction.peak(net_b, window=daily_steps)[-1]
+        peak_all_c = CostFunction.peak(net_c, window=env.time_steps)[-1]
+        peak_all_b = CostFunction.peak(net_b, window=env.time_steps)[-1]
 
         legacy_district_base = pd.DataFrame([{
             'cost_function': 'ramping_average',

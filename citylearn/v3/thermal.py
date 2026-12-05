@@ -390,6 +390,29 @@ class ISO13790Building(DynamicsBuilding):
         # update overwrites it with that step's own result).
         if t + 1 < len(sim.indoor_dry_bulb_temperature):
             sim.indoor_dry_bulb_temperature[t + 1] = theta_air
+        # Audit 2026-12-04: the indoor relative humidity follows the controlled run too (the CSV holds the
+        # as-billed operation, tools/dataset/build_v6_parts.py _indoor_humidity): the delivered cooling dries the
+        # outdoor air towards the design humidity ratio in proportion to the latent load it covers.
+        humidity = getattr(sim, 'indoor_relative_humidity', None)
+        if humidity is not None and t < len(humidity):
+            value = indoor_relative_humidity_pct(theta_air, theta_e, float(self.weather.outdoor_relative_humidity[t]),
+                                                 delivered_w=float(sim.cooling_demand[t])*1000.0, latent_w=latent,
+                                                 w_in=d.w_in, pressure_kpa=d.pressure_kpa)
+            humidity[t] = value
+            if t + 1 < len(humidity):
+                humidity[t + 1] = value
+
+
+def indoor_relative_humidity_pct(theta_air: float, theta_e: float, rh_e: float, *, delivered_w: float,
+                                 latent_w: float, w_in: float, pressure_kpa: float) -> float:
+    """Relative humidity (%) of the indoor air: outdoor humidity ratio without cooling, the design ratio
+    ``w_in`` when the delivered cooling covers the latent load, linear in the covered share in between."""
+    w_out = humidity_ratio(theta_e, rh_e, pressure_kpa)
+    coverage = 1.0 if latent_w <= 0.0 and delivered_w > NO_COOLING_W else (
+        0.0 if latent_w <= 0.0 else min(1.0, max(0.0, delivered_w)/latent_w))
+    w = w_out - coverage*max(0.0, w_out - w_in)
+    saturation = humidity_ratio(theta_air, 100.0, pressure_kpa)
+    return float(np.clip(100.0*w/saturation, 0.0, 100.0)) if saturation > 0 else 100.0
 
 
 def as_billed_cooling_action(building) -> float:

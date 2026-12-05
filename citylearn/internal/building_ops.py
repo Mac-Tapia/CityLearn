@@ -205,9 +205,12 @@ class BuildingOpsService:
             connected_car = charger.connected_electric_vehicle
 
             if connected_car is not None:
+                # Energy the charger really exchanged at the last simulated step (grid side, after the battery
+                # limits), not the commanded energy of past_charging_action_values_kwh (audit 2026-12-04).
                 last_charged_kwh = 0.0
-                if 0 <= endogenous_t < len(charger.past_charging_action_values_kwh):
-                    last_charged_kwh = float(charger.past_charging_action_values_kwh[endogenous_t])
+                consumption = charger.electricity_consumption
+                if 0 <= endogenous_t < len(consumption):
+                    last_charged_kwh = float(consumption[endogenous_t])
 
                 battery_soc = connected_car.battery.soc[endogenous_t]
                 previous_battery_soc = connected_car.battery.initial_soc if endogenous_t == 0 else connected_car.battery.soc[endogenous_t - 1]
@@ -315,6 +318,14 @@ class BuildingOpsService:
             'power_outage': building.power_outage_signal[t],
             'electric_vehicles_chargers_dict': electric_vehicle_chargers_dict,
             'washing_machines_dict': washing_machines_dict,
+            # 2026-12-04: unserved trip energy of the step (runtime._endogenous_arrival) and the battery capacity
+            # of the building's fleet, for the EV service term of the v3 reward (not agent observations).
+            'electric_vehicle_unserved_trip_kwh': float(building.electric_vehicle_unserved_trip_kwh[t])
+            if t < len(building.electric_vehicle_unserved_trip_kwh) else 0.0,
+            'electric_vehicle_fleet_capacity_kwh': getattr(building, '_ev_fleet_capacity_kwh', None),
+            # SPEC-016 D-V6-69 (owner 2026-12-04): export price of the step (citylearn.v3.export_tariff), for the cost terms of the
+            # v3 reward (not an agent observation).
+            'electricity_export_pricing': float(building.electricity_export_pricing[t]),
         })
 
         if (
@@ -941,37 +952,144 @@ class BuildingOpsService:
 
         return adjusted_actions, adjusted_storage_action
 
+    def _next_trip_kwh(self, ev_name: str, step: int) -> float:
+        """Energy (kWh) of the vehicle's next trip after ``step``: the trip written on its next connection row of
+        this building's charger CSVs (``electric_vehicle_trip_kwh``); 0 when the model has no such row."""
+        building = self.building
+        table = getattr(building, '_ev_trip_table', None)
+        if table is None:
+            rows = {}
+            for charger in building.electric_vehicle_chargers or []:
+                sim = charger.charger_simulation
+                trips = getattr(sim, 'electric_vehicle_trip_kwh', None)
+                if trips is None:
+                    continue
+                ids = sim.electric_vehicle_id
+                for i in range(min(len(ids), len(trips))):
+                    value = trips[i]
+                    if isinstance(ids[i], str) and np.isfinite(value) and value > 0.0:
+                        rows.setdefault(ids[i], []).append((i, float(value)))
+            table = {name: (np.array([r[0] for r in sorted(v)]), np.array([r[1] for r in sorted(v)]))
+                     for name, v in rows.items()}
+            building._ev_trip_table = table
+        entry = table.get(ev_name)
+        if entry is None:
+            return 0.0
+        steps, trips = entry
+        index = int(np.searchsorted(steps, step, side='right'))
+        return float(trips[index]) if index < len(steps) else 0.0
+
+    def _limit_ev_actions_physically(self, actions: Optional[Mapping[str, float]]) -> Optional[Mapping[str, float]]:
+        """SPEC-016 D-V6-63 (owner, 2026-12-04): physical limits of the EV actions of a v3 schema.
+
+        - a socket without a connected vehicle requests nothing (its action becomes 0), so no requested power of an
+          empty socket enters any building balance;
+        - a charger without discharge power (motos and mototaxis, G2V only, D-V6-45) never discharges;
+        - a discharge stops at the vehicle's floor, 1 - depth_of_discharge plus the energy of its next trip when
+          the model has it (``_next_trip_kwh``), with the charger and battery efficiencies on the grid side;
+        - the export of the building's connection point is limited only if the schema declares
+          ``electric_vehicle_export_limit_kw`` (no traceable value for Iquitos, declared in SPEC-016).
+        """
+        building = self.building
+        if getattr(building, '_ev_discharge_mode', None) is None or not actions:
+            return actions
+        lookup = getattr(building, '_charger_lookup', None) or {
+            c.charger_id: c for c in (building.electric_vehicle_chargers or [])}
+        t = int(building.time_step)
+        hours = float(getattr(building, 'algorithm_action_based_time_step_hours_ratio', 1.0) or 1.0)
+        limited = dict(actions)
+        for cid, action in actions.items():
+            charger = lookup.get(cid)
+            if charger is None:
+                continue
+            value = self._safe_scalar(action, 0.0)
+            ev = getattr(charger, 'connected_electric_vehicle', None)
+            if ev is None:
+                limited[cid] = 0.0
+                continue
+            if value >= 0.0:
+                continue
+            max_discharge = self._safe_scalar(getattr(charger, 'max_discharging_power', 0.0), 0.0)
+            if max_discharge <= 0.0:
+                limited[cid] = 0.0
+                continue
+            battery = ev.battery
+            capacity = float(battery.capacity) or 1.0
+            soc = float(battery.soc[t - 1]) if t > 0 else float(battery.soc[0])
+            dod = getattr(battery, 'depth_of_discharge', 1.0)
+            dod = 1.0 if dod is None or not np.isfinite(dod) else float(dod)
+            floor = min(1.0, (1.0 - dod) + self._next_trip_kwh(ev.name, t)/capacity)
+            available_kwh = max(0.0, soc - floor)*capacity
+            efficiency = float(charger.get_efficiency(abs(value), False))
+            battery_efficiency = self._safe_scalar(getattr(battery, 'efficiency', 1.0), 1.0) or 1.0
+            grid_kwh = available_kwh*efficiency*min(battery_efficiency, 1.0)
+            requested_kwh = abs(value)*max_discharge*hours
+            if requested_kwh > grid_kwh:
+                limited[cid] = -grid_kwh/(max_discharge*hours) if grid_kwh > 1e-9 else 0.0
+        export_limit = getattr(building, '_ev_export_limit_kw', None)
+        if export_limit is not None:
+            discharge_kw = -sum(self._charger_requested_power_kw(lookup[c], a) for c, a in limited.items()
+                                if c in lookup and a < 0.0)
+            if discharge_kw > export_limit > -1e-9:
+                factor = max(export_limit, 0.0)/discharge_kw
+                limited = {c: (a*factor if a < 0.0 else a) for c, a in limited.items()}
+        return limited
+
     def _cap_ev_discharge_to_demand(self, actions: Optional[Mapping[str, float]],
                                     electrical_storage_action: Optional[float],
                                     cooling_device_action: Optional[float] = None) -> Optional[Mapping[str, float]]:
-        """SPEC-016 D-V6-28: scale EV discharge so it never exceeds the building's own demand (no export).
-
-        Demand = non-controllable load net of PV + storage charging + EV charging requested this step. Only
-        active with schema ``electric_vehicle_discharge_limit: building_demand``.
-        """
+        """SPEC-016 D-V6-28 (trial14 and earlier, schema ``electric_vehicle_discharge_limit: building_demand``):
+        scale EV discharge so it never exceeds the building's own demand (no export). Replaced for new datasets
+        by D-V6-63 (V2G with export). Demand = non-controllable load net of PV + the cooling the thermostat lets
+        the unit deliver + the effective BESS discharge (a BESS charge is not demand the EV may serve: no
+        EV -> BESS -> grid) + the requests of sockets with a connected vehicle (empty sockets are 0 already)."""
         building = self.building
         if not getattr(building, '_ev_discharge_to_demand', False) or not actions:
             return actions
         lookup = getattr(building, '_charger_lookup', None) or {
             c.charger_id: c for c in (building.electric_vehicle_chargers or [])}
-        requests = {cid: self._charger_requested_power_kw(lookup[cid], a) for cid, a in actions.items() if cid in lookup}
+        requests = {cid: self._charger_requested_power_kw(lookup[cid], a) for cid, a in actions.items()
+                    if cid in lookup and getattr(lookup[cid], 'connected_electric_vehicle', None) is not None}
         discharge_kw = -sum(kw for kw in requests.values() if kw < 0.0)
         if discharge_kw <= 1e-9:
             return actions
         base_kw, _ = self._estimate_non_controllable_base_power()
         base_kw += self._controlled_cooling_correction_kw(cooling_device_action)
-        demand_kw = base_kw + self._storage_requested_power_kw(electrical_storage_action) \
-            + sum(kw for kw in requests.values() if kw > 0.0)
+        storage_kw = self._effective_storage_power_kw(electrical_storage_action)
+        demand_kw = base_kw + min(storage_kw, 0.0) + sum(kw for kw in requests.values() if kw > 0.0)
         allowed_kw = max(0.0, demand_kw)
         if discharge_kw <= allowed_kw + 1e-9:
             return actions
         factor = allowed_kw/discharge_kw
         return {cid: (a*factor if requests.get(cid, 0.0) < 0.0 else a) for cid, a in actions.items()}
 
+    def _effective_storage_power_kw(self, action: Optional[float]) -> float:
+        """BESS power the action can really move this step: a charge is limited by the room left, a discharge by
+        the energy above the minimum SOC (1 - depth_of_discharge), both on the grid side."""
+        requested = self._storage_requested_power_kw(action)
+        storage = getattr(self.building, 'electrical_storage', None)
+        if storage is None or abs(requested) <= 1e-12:
+            return 0.0
+        capacity = self._safe_scalar(getattr(storage, 'capacity', 0.0), 0.0)
+        if capacity <= 0.0:
+            return 0.0
+        t = int(self.building.time_step)
+        soc = self._safe_index(storage.soc, t - 1, 0.0) if t > 0 else self._safe_scalar(
+            getattr(storage, 'initial_soc', 0.0), 0.0)
+        hours = float(self.building.seconds_per_time_step)/3600.0
+        efficiency = self._safe_scalar(getattr(storage, 'efficiency', 1.0), 1.0) or 1.0
+        dod = self._safe_scalar(getattr(storage, 'depth_of_discharge', 1.0), 1.0)
+        if requested > 0.0:
+            room_kwh = max(0.0, 1.0 - soc)*capacity/max(efficiency, 1e-9)
+            return min(requested, room_kwh/hours)
+        above_kwh = max(0.0, soc - (1.0 - dod))*capacity*efficiency
+        return -min(-requested, above_kwh/hours)
+
     def _controlled_cooling_correction_kw(self, cooling_device_action: Optional[float]) -> float:
         """SPEC-016 D-V6-53: with the air conditioning as an action (a building with thermal dynamics), the cooling
-        electricity of this step is the action's share of the nominal power, not the data's cooling, which the
-        base estimate uses. Returns what to add to that estimate (0 for a building without the cooling action)."""
+        electricity of this step is the action's share of the nominal power, cut by the unit's thermostat (the
+        same limit ``ISO13790Building.update_cooling_demand`` applies), not the data's cooling, which the base
+        estimate uses. Returns what to add to that estimate (0 for a building without the cooling action)."""
         building = self.building
         if cooling_device_action is None or not np.isfinite(cooling_device_action) \
                 or 'cooling_device' not in building.active_actions or not getattr(building, 'simulate_dynamics', False):
@@ -981,9 +1099,19 @@ class BuildingOpsService:
         estimated = self._safe_scalar(building.cooling_device.get_input_power(
             self._safe_index(building.energy_from_cooling_device, t, 0.0)
             + self._safe_index(building.cooling_storage.energy_balance, t, 0.0), temperature, heating=False), 0.0)
-        planned = max(0.0, float(cooling_device_action))*float(building.cooling_device.nominal_power)\
-            *float(getattr(building, 'algorithm_action_based_time_step_hours_ratio', 1.0) or 1.0)
-        return min(planned, float(building.cooling_device.nominal_power)) - estimated
+        nominal = float(building.cooling_device.nominal_power)
+        planned = min(max(0.0, float(cooling_device_action))*nominal
+                      * float(getattr(building, 'algorithm_action_based_time_step_hours_ratio', 1.0) or 1.0), nominal)
+        mode = getattr(building.energy_simulation, 'hvac_mode', None)
+        if mode is not None and t < len(mode) and mode[t] not in (1, 3):
+            planned = 0.0
+        limit = getattr(building, '_thermostat_limit_kwh', None)
+        if callable(limit) and planned > 0.0:
+            thermal = min(self._safe_scalar(building.cooling_device.get_max_output_power(
+                temperature, heating=False, max_electric_power=planned), 0.0), self._safe_scalar(limit(), 0.0))
+            planned = self._safe_scalar(building.cooling_device.get_input_power(thermal, temperature, heating=False),
+                                        0.0)
+        return planned - estimated
 
     def apply_charging_constraints_to_actions(
         self,
@@ -997,6 +1125,7 @@ class BuildingOpsService:
 
         building._charging_constraint_penalty_kwh = 0.0
         building._charging_constraint_last_penalty_kwh = 0.0
+        actions = self._limit_ev_actions_physically(actions)
         actions = self._cap_ev_discharge_to_demand(actions, electrical_storage_action, cooling_device_action)
 
         if not building._charging_constraints_enabled:

@@ -541,13 +541,17 @@ def service_measures(env, ev_departure_success_rate: Optional[float] = None) -> 
         band = np.asarray(getattr(sim, "comfort_band", np.full(end, 2.0))[:end], dtype=float)
         occupants = (np.asarray(sim.occupant_count[:end], dtype=float) if getattr(sim, "occupant_count", None)
                      is not None else np.zeros(end))
-        applicable = (set_point > 0.0) & (occupants > 0.0) & np.isfinite(indoor)
+        applicable = (set_point > 0.0) & (occupants >= 1.0) & np.isfinite(indoor)   # one person (2026-12-04)
         hours += int(applicable.sum())
         hot += int((applicable & (indoor > set_point + band)).sum())
     rate = None if ev_departure_success_rate is None or not np.isfinite(ev_departure_success_rate) \
         else float(ev_departure_success_rate)
     return {"discomfort_hot_proportion": (hot / hours) if hours else None, "occupied_cooling_hours": hours,
-            "ev_departure_success_rate": rate}
+            "ev_departure_success_rate": rate,
+            # Audit 2026-12-04: trip energy the vehicles could not take from their battery above the minimum SOC
+            # (internal/runtime.py _endogenous_arrival); before, the SOC was clipped at 0 and that energy vanished.
+            "ev_unserved_trip_kwh": float(sum(float(np.sum(getattr(b, "electric_vehicle_unserved_trip_kwh",
+                                                                  np.zeros(1)))) for b in getattr(env, "buildings", [])))}
 
 
 def evaluate_objectives(env) -> Dict[str, Any]:

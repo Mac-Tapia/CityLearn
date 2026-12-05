@@ -109,8 +109,11 @@ def check_contract(env) -> ContractReport:
         elif np.asarray(observations[agent]).reshape(-1).shape[0] != obs_dims[agent]:
             failures.append(f"{agent}: observation size differs from its space")
     state = np.asarray(env.state()).reshape(-1)
-    if state.shape[0] != sum(obs_dims.values()):
-        failures.append(f"state size {state.shape[0]} != sum of local observations {sum(obs_dims.values())}")
+    # SPEC-016 D-V6-64: the CTDE state is the local observations plus the critic-only day accumulators.
+    extra = len(getattr(env, "CRITIC_EXTRA_NAMES", ()))
+    if state.shape[0] != sum(obs_dims.values()) + extra:
+        failures.append(f"state size {state.shape[0]} != sum of local observations {sum(obs_dims.values())}"
+                        f" + {extra} critic extras")
     zero = {a: np.zeros(act_dims[a], dtype=np.float32) for a in agents}
     result = env.step(zero)
     if len(result) != 5:
@@ -165,8 +168,17 @@ def _step_offpolicy(env, rng):
 
 
 def _step_maac(env, rng):
+    """One step of the MAAC adapter with a random action: one level per equipment on the grid of the campaign
+    (``MultiDiscrete``, flat one-hot blocks, SPEC-015 D-M3-9) or one row of the table (``Discrete``)."""
     env.reset()
-    out = env.step([[np.eye(s.n)[int(rng.integers(s.n))] for s in env.action_space]])
+    actions = []
+    for space in env.action_space:
+        if hasattr(space, "nvec"):
+            blocks = [np.eye(int(n))[int(rng.integers(int(n)))] for n in np.asarray(space.nvec).reshape(-1)]
+            actions.append(np.concatenate(blocks).astype(np.float32))
+        else:
+            actions.append(np.eye(space.n)[int(rng.integers(space.n))])
+    out = env.step([actions])
     return float(np.sum(out[1]))
 
 
@@ -218,7 +230,12 @@ def operational_gate(schema_path, *, backends: Optional[List[str]] = None, steps
     return GateResult(passed=not failures, failures=failures, contract=contract, backends=results)
 
 
-_DISCRETE = {"action_bins": 3, "discrete_action_mode": "axis"}
+# Audit 2026-12-04: the operational gate steps MAAC as the campaign trains it (configs/algorithms/native.yaml,
+# discrete_action_mode grid on the common action grid of citylearn.v3.action_grid, SPEC-015 D-M3-9/D-M3-10), not
+# the former 3-bin axis table.
+from citylearn.v3.action_grid import LEVELS as _GRID_LEVELS  # noqa: E402
+
+_DISCRETE = {"action_bins": _GRID_LEVELS, "discrete_action_mode": "grid"}
 
 for _spec in (
     MADRLBackend("HAPPO", "continuous", "per_agent", True, f"{_COMMON}:CityLearnHARLEnv",

@@ -6,6 +6,7 @@ import argparse
 import time
 import traceback
 from pathlib import Path
+from typing import Optional, Sequence
 
 import numpy as np
 import torch
@@ -15,6 +16,9 @@ import episode_resume
 import maac_exact_resume
 from checkpoint_state import restore_owner_training_state, save_owner_training_state
 from citylearn_v3_training_common import (
+    action_semantics,
+    append_algorithm_diagnostics,
+    terminal_flags,
     CityLearnMAACVecEnv,
     NoOpLogger,
     add_common_citylearn_args,
@@ -71,8 +75,9 @@ def parse_args():
                         help="Author default, external/MAAC/main.py --pi_lr.")
     parser.add_argument("--q-lr", default=1e-3, type=float)
     parser.add_argument("--tau", default=1e-3, type=float)
-    parser.add_argument("--gamma", default=0.9999, type=float,
-                        help="Discount factor. Use 0.9999 for year-long (8760-step) episodes.")
+    parser.add_argument("--gamma", default=0.99, type=float,
+                        help="Discount factor; default 0.99, the authors' value and the lowest of the campaign grid "
+                             "(configs/algorithms/native.yaml hyperparameter_grid gamma [0.99, 0.999]; WP-ALG 2026-12-04).")
     parser.add_argument("--reward-scale", default=100.0, type=float,
                         help="Author default, external/MAAC/main.py --reward_scale (entropy weight 1/scale).")
     parser.add_argument("--norm-rews", default=True, type=_parse_bool,
@@ -161,8 +166,79 @@ def _action_size(space) -> int:
     return int(sum(int(v) for v in nvec)) if nvec is not None else int(space.n)
 
 
+# D-M3-32: per-branch temperature 1/reward_scale; joint 1/(reward_scale*K).
+def maac_reward_normalization(replay_buffer, *, reward_scale: float, norm_rews: bool,
+                              entropy_branches: Optional[Sequence[int]] = None) -> dict:
+    """WP-ALG (Dec-POMDP audit item 6): the author standardizes every sampled reward with the mean and std of the
+    whole filled replay (external/MAAC/utils/buffer.py sample); both move while the replay fills.
+
+    With log pi / K (WP-ALG item 5) the temperature is per branch: alpha = 1 / reward_scale on standardized rewards,
+    i.e. std / reward_scale in reward units (``entropy_weight_per_branch_by_agent``). Over an agent's joint policy of
+    K branches it is alpha / K (``joint_entropy_temperature_by_agent``, standardized units), so it differs between
+    agents with different equipment counts.
+    """
+    filled = int(getattr(replay_buffer, "filled_i", 0) or 0)
+    branches = [max(1, int(k)) for k in (entropy_branches or [1]*len(replay_buffer.rew_buffs))]
+    joint = [1.0 / (float(reward_scale) * k) for k in branches]
+    if not filled:
+        return {"replay_filled": 0, "reward_mean_by_agent": None, "reward_std_by_agent": None,
+                "entropy_weight_per_branch_by_agent": None, "joint_entropy_temperature_by_agent": joint}
+    means = [float(np.mean(buf[:filled])) for buf in replay_buffer.rew_buffs]
+    stds = [float(np.std(buf[:filled])) for buf in replay_buffer.rew_buffs]
+    weight = [(sd if norm_rews else 1.0) / float(reward_scale) for sd in stds]
+    return {"replay_filled": filled, "reward_mean_by_agent": means, "reward_std_by_agent": stds,
+            "entropy_weight_per_branch_by_agent": weight, "joint_entropy_temperature_by_agent": joint}
+
+
+# D-M3-30: time-limit truncation stored as done 0.
+def maac_push_transition(replay_buffer, obs, agent_actions, rewards, next_obs, dones, infos) -> None:
+    """WP-ALG item 3 (Pardo et al. 2018): the end of the split is a time limit; the transition keeps its real final
+    observation (the env does not auto-reset) and done 0 (``terminal_flags``), so the soft target bootstraps."""
+    replay_buffer.push(obs, agent_actions, rewards, next_obs, terminal_flags(dones, infos))
+
+
+# Hyperparameters AttentionSAC.init_from_save takes from the saved init_dict instead of the command line.
+MAAC_SAVED_HYPERPARAMETERS = {"gamma": "gamma", "tau": "tau", "reward_scale": "reward_scale", "pi_lr": "pi_lr",
+                              "q_lr": "q_lr", "pol_hidden_dim": "hidden_size", "critic_hidden_dim": "hidden_size",
+                              "attend_heads": "attend_heads"}
+
+
+# D-M3-35: init_from_save refuses differing hyperparameters.
+def maac_require_loaded_hyperparameters(model, args) -> None:
+    """WP-ALG audit M4: a heuristic resume (init_from_save) continues with the SAVED gamma, tau, reward scale and rates;
+    a command line that asks for other values is refused instead of being silently ignored."""
+    init = dict(getattr(model, "init_dict", {}) or {})
+    differing = {key: (init.get(key), getattr(args, arg)) for key, arg in MAAC_SAVED_HYPERPARAMETERS.items()
+                 if key in init and init.get(key) != getattr(args, arg)}
+    if differing:
+        raise episode_resume.EpisodeResumeError(
+            f"the MAAC checkpoint was trained with other hyperparameters (saved, requested): {differing}")
+
+
+def maac_episode_diagnostics(model, *, training_episode: int, replay_buffer=None, reward_scale: float = 100.0,
+                             norm_rews: bool = True) -> dict:
+    """Mean entropy per branch of every agent over the episode's policy updates (AttentionSAC.pop_branch_entropy)."""
+    rows = model.pop_branch_entropy() if hasattr(model, "pop_branch_entropy") else []
+    by_agent = [float(np.mean(column)) for column in zip(*rows)] if rows else None
+    normalization = ({} if replay_buffer is None else
+                     maac_reward_normalization(replay_buffer, reward_scale=reward_scale, norm_rews=norm_rews,
+                                               entropy_branches=getattr(model, "entropy_branches", None)))
+    return {
+        **normalization,
+        "algorithm": "MAAC", "phase": "train", "training_episode": int(training_episode),
+        "env_episode": int(training_episode) - 1, "policy_updates": len(rows),
+        "branch_entropy_mean_by_agent": by_agent,
+        "branch_entropy_mean": float(np.mean(by_agent)) if by_agent else None,
+        "entropy_branches": list(getattr(model, "entropy_branches", []) or []),
+    }
+
+
 def main() -> int:
     args = parse_args()
+    # WP-ALG audit A1: fingerprints of the arguments as given (the launcher later rewrites --episodes and
+    # --buffer-length) and of the code and dataset; an exact resume must match both.
+    exact_run = episode_resume.run_fingerprint(args)
+    exact_code = episode_resume.code_fingerprint("MAAC", args.schema_path)
     ensure_project_paths()
     add_external_path("MAAC")
     # The MAAC repo has top-level ``utils`` and ``algorithms`` names. Remove
@@ -185,12 +261,7 @@ def main() -> int:
     exact_checkpoint = None
     if args.resume_exact:
         # SPEC-015 D-M3-14: only a verified episode checkpoint resumes; the heuristic plan is never consulted.
-        exact_checkpoint = episode_resume.load_episode_checkpoint(output_dir, algorithm="MAAC")
-        if exact_checkpoint is None:
-            raise episode_resume.EpisodeResumeError(
-                f"{episode_resume.RESUME_FLAG} needs {episode_resume.resume_root(output_dir)}/"
-                f"{episode_resume.MANIFEST}; there is none"
-            )
+        exact_checkpoint = maac_exact_resume.load_checkpoint(output_dir, run=exact_run, code=exact_code)
         exact_completed = int(exact_checkpoint["episode"])
         resume_plan = {
             "active": exact_completed > 0,
@@ -220,6 +291,7 @@ def main() -> int:
             episode_time_steps=args.episode_time_steps,
             allow_resume=bool(getattr(args, "resume", True)),
         )
+        episode_resume.refuse_heuristic_resume_with_providers(resume_plan)   # WP-ALG audit M4
     if resume_plan.get("active") and not args.resume_exact:
         args.episodes = int(resume_plan["remaining_episodes"])
         print(
@@ -297,6 +369,7 @@ def main() -> int:
 
     if resume_plan.get("active") and resume_plan.get("maac_checkpoint"):
         model = AttentionSAC.init_from_save(str(resume_plan["maac_checkpoint"]), load_critic=True)
+        maac_require_loaded_hyperparameters(model, args)
         print(f"[maac] Loaded {resume_plan['maac_checkpoint']}", flush=True)
         model.prep_training(device="gpu" if use_gpu else "cpu")
     training_state_resume = None
@@ -399,6 +472,14 @@ def main() -> int:
         "gpu_runtime": gpu_runtime,
         "algorithm_family": "MADRL",
         "critic": "multi-agent attention critic",
+        "entropy_per_branch": "log_pi / K in the soft target and the policy loss (WP-ALG item 5)",
+        "time_limit_bootstrap": "end of the split stored with done 0 (WP-ALG item 3)",
+        "critic_input": "attention critic over every agent's own observation and action (Iqbal and Sha 2019); "
+                        "it does not read CityLearnDecPOMDPEnv.state()",
+        "entropy_temperature": "per branch alpha = 1/reward_scale on standardized rewards; joint alpha/K per agent; "
+                               "the soft target subtracts it outside gamma (author's r + gamma Q' - alpha log pi')",
+        **action_semantics("MAAC", env.adapter),
+        "algorithm_diagnostics": "data/algorithm_diagnostics.jsonl",
         "reward_function": "citylearn.v3.reward.CityLearnV3MADRLRewardFunction",
         "reward_profile": "MAAC",
         "reward_metadata": env.adapter.reward_metadata,
@@ -443,7 +524,9 @@ def main() -> int:
                     agent_actions = [action.data.cpu().numpy() for action in torch_agent_actions]
                     env_actions = [[action[i] for action in agent_actions] for i in range(env.num_envs)]
                     next_obs, rewards, dones, infos = env.step(env_actions)
-                    replay_buffer.push(obs, agent_actions, rewards, next_obs, dones)
+                    # WP-ALG item 3 (Pardo et al. 2018): the end of the split is a time limit; the transition keeps
+                    # its real final observation (the env does not auto-reset) and done 0, so the target bootstraps.
+                    maac_push_transition(replay_buffer, obs, agent_actions, rewards, next_obs, dones, infos)
                     replay_total += int(obs.shape[0])
                     obs = next_obs
                     t += env.num_envs
@@ -467,6 +550,10 @@ def main() -> int:
                     if np.all(dones):
                         break
 
+                # WP-ALG item 9: entropy per branch of this episode's policy updates (before its checkpoint).
+                append_algorithm_diagnostics(output_dir, maac_episode_diagnostics(
+                    model, training_episode=episode + 1, replay_buffer=replay_buffer,
+                    reward_scale=float(args.reward_scale), norm_rews=bool(args.norm_rews)))
                 try:
                     _save_maac_checkpoint(
                         model,
@@ -499,6 +586,7 @@ def main() -> int:
                                 # MAAC explores by sampling its categorical policies with the torch RNG
                                 # (explore=True); it has no epsilon or noise schedule to store.
                                 "exploration": "policy_sampling_torch_rng",
+                                **episode_resume.fingerprint_counters(exact_run, exact_code),
                             },
                             replay_chunk=maac_exact_resume.replay_chunk(
                                 replay_buffer, episode_first_transition, replay_total,

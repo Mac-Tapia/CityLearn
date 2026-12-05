@@ -1,6 +1,7 @@
 # Decisions implemented here (governance/decision_traceability.yaml):
 #   D-V6-12: one agent per building
 #   D-M3-25: the reward axis references from the uncontrolled run of the loaded split
+#   D-V6-75: the pending demand charge of the reward as a local observation (bill_demand_charge_debt)
 """PettingZoo Dec-POMDP wrapper for CityLearn MADRL experiments.
 
 The thesis experiments use CityLearn as a decentralized partially observable
@@ -123,8 +124,11 @@ class CityLearnDecPOMDPEnv(ParallelEnv):
                 for b in getattr(core, "buildings", [])])
         if hasattr(reward_function, "set_baseline_series"):
             # SPEC-015 D-M3-25: every term and axis relative to its magnitude in the uncontrolled run of this split.
-            from citylearn.v3.baseline import uncontrolled_net_series
+            from citylearn.v3.baseline import attach_uncontrolled_ev_charging, uncontrolled_net_series
             buildings = getattr(core, "buildings", [])
+            # SPEC-016 D-V6-70: the uncontrolled run includes unmanaged EV charging (cached on each building).
+            if hasattr(core, "electric_vehicles"):
+                attach_uncontrolled_ev_charging(core)
             # The demand charge of the uncontrolled run is replayed with the bill tariff rows of this episode
             # (citylearn.v3.bill): its block and month, so the cost axis reference includes cost_peak_billing.
             bill_series = None
@@ -135,12 +139,33 @@ class CityLearnDecPOMDPEnv(ParallelEnv):
                 for table, b in zip(self._bill.tables, buildings):
                     months = np.asarray(b.energy_simulation.month)
                     bill_series.append({"peak_block": np.asarray(table["peak_block"])[start:start + months.size],
-                                        "month": months})
+                                        "month": months,
+                                        "rate": np.asarray(table["demand_usd_kw_month"],
+                                                           dtype=float)[start:start + months.size]})
             reward_function.set_baseline_series(
                 [uncontrolled_net_series(b) for b in buildings],
                 [np.asarray(b.pricing.electricity_pricing, dtype=float) for b in buildings],
                 [np.asarray(b.carbon_intensity.carbon_intensity, dtype=float) for b in buildings],
-                bill_series=bill_series)
+                bill_series=bill_series,
+                export_price_series=[np.asarray(b.electricity_export_pricing, dtype=float)
+                                     if hasattr(b, "electricity_export_pricing") else None for b in buildings])
+        # SPEC-016 D-V6-75: the pending demand charge of the reward, over c x p_ref_i, is a local observation of every
+        # agent (after the bill fields), so actor and critic see the state the spread reward depends on (MAAC's
+        # critic reads only local observations). Its space is [0, the bound declared by peak_debt_bound].
+        self._debt_high: List[float] = []
+        if self._bill is not None:
+            n_steps = int(getattr(core, "time_steps", 0) or 0)
+            for i in range(len(self.possible_agents)):
+                if hasattr(reward_function, "peak_debt_bound"):
+                    self._debt_high.append(float(reward_function.peak_debt_bound(
+                        i, float(np.max(self._bill.tables[i]["demand_usd_kw_month"])), self._bill.peak_bound[i],
+                        n_steps)))
+                else:
+                    self._debt_high.append(1.0)
+            self._observation_spaces = {
+                agent: self._with_debt_space(i, space)
+                for i, (agent, space) in enumerate(self._observation_spaces.items())
+            }
         self.state_space = self._build_state_space()
         self._last_observations: Dict[str, np.ndarray] = {}
 
@@ -191,6 +216,8 @@ class CityLearnDecPOMDPEnv(ParallelEnv):
             for agent in self.agents
         ]
 
+        core = getattr(self.env, "unwrapped", self.env)
+        self._applied_step = int(getattr(core, "time_step", 0))
         result = cast(Tuple, self.env.step(ordered_actions))
         if len(result) == 5:
             observations, rewards, terminated, truncated, info = result
@@ -230,7 +257,26 @@ class CityLearnDecPOMDPEnv(ParallelEnv):
         if not values:
             return np.zeros(self.state_space.shape, dtype=np.float32)
 
-        return np.concatenate(values).astype(np.float32, copy=False)
+        return np.concatenate(values + [self._critic_extra()]).astype(np.float32, copy=False)
+
+    # SPEC-016 D-V6-64 (audit 2026-12-04): the daily flexibility terms of the v3 reward depend on accumulators of
+    # the day (max|P|, mean|P|, step of the day) that no agent observes. They are appended, normalized, to the
+    # centralized critic state only (HAPPO and MATD3 critics read state()); the actors never receive them. MAAC's
+    # critic is built on the agents' observations and actions (Iqbal and Sha), not on state(), so it does not use
+    # them: declared.
+    CRITIC_EXTRA_NAMES = ("critic_day_max_abs_power", "critic_day_mean_abs_power", "critic_day_step_fraction")
+
+    def _critic_extra(self) -> np.ndarray:
+        reward_function = getattr(getattr(self.env, "unwrapped", self.env), "reward_function", None)
+        if not hasattr(reward_function, "day_state"):
+            return np.zeros(3, dtype=np.float32)
+        day_max, day_mean, step = reward_function.day_state()
+        refs = getattr(reward_function, "_baseline_refs", None) or {}
+        scale = float((refs.get("flex_terms") or {}).get("daily_peak") or 0.0)
+        if scale <= 0.0:
+            scale = max(day_max, 1.0)
+        steps = float(reward_function._steps_per_day())
+        return np.asarray([day_max / scale, day_mean / scale, min(step / steps, 1.0)], dtype=np.float32)
 
     def get_kpis(self) -> Dict[str, float]:
         """Return CityLearn v2 KPI summary for reporting."""
@@ -284,6 +330,9 @@ class CityLearnDecPOMDPEnv(ParallelEnv):
             lows.append(np.asarray(space.low, dtype=np.float32).reshape(-1))
             highs.append(np.asarray(space.high, dtype=np.float32).reshape(-1))
 
+        # critic-only day accumulators (_critic_extra): |P| over the mean daily peak without control, step share
+        lows.append(np.zeros(3, dtype=np.float32))
+        highs.append(np.asarray([10.0, 10.0, 1.0], dtype=np.float32))
         return spaces.Box(
             low=np.concatenate(lows).astype(np.float32, copy=False),
             high=np.concatenate(highs).astype(np.float32, copy=False),
@@ -299,8 +348,28 @@ class CityLearnDecPOMDPEnv(ParallelEnv):
             names = list(self.env.observation_names[index])
         if getattr(self, "_bill", None) is not None:
             from citylearn.v3.bill import FIELDS
-            names = names + list(FIELDS)
+            names = names + list(FIELDS) + [self.DEBT_FIELD]
         return names
+
+    # SPEC-016 D-V6-75: name of the pending demand charge observation (debt / (c x p_ref_i)).
+    DEBT_FIELD = "bill_demand_charge_debt"
+
+    def _with_debt_space(self, index: int, space: spaces.Box) -> spaces.Box:
+        high = 1.0 if self._bill_normalized else self._debt_high[index]
+        return spaces.Box(
+            low=np.concatenate([np.asarray(space.low, dtype=np.float32), np.zeros(1, dtype=np.float32)]),
+            high=np.concatenate([np.asarray(space.high, dtype=np.float32), np.asarray([high], dtype=np.float32)]),
+            dtype=np.float32,
+        )
+
+    def _debt_observation(self, index: int) -> float:
+        reward_function = getattr(getattr(self.env, "unwrapped", self.env), "reward_function", None)
+        state = reward_function.peak_debt_state() if hasattr(reward_function, "peak_debt_state") else []
+        value = float(state[index]) if index < len(state) else 0.0
+        highs = getattr(self, "_debt_high", None) or []
+        high = highs[index] if index < len(highs) else 1.0
+        value = min(max(value, 0.0), high)       # declared bound; peak_debt_bound documents when it holds
+        return value / high if self._bill_normalized else value
 
     def _with_bill_space(self, index: int, space: spaces.Box) -> spaces.Box:
         high = self._bill.bounds(index, self._bill_normalized)
@@ -331,6 +400,7 @@ class CityLearnDecPOMDPEnv(ParallelEnv):
                 agent: np.concatenate([
                     value,
                     np.asarray(bill.observe(self._agent_index[agent], t, self._bill_normalized), dtype=np.float32),
+                    np.asarray([self._debt_observation(self._agent_index[agent])], dtype=np.float32),
                 ]).astype(np.float32)
                 for agent, value in out.items()
             }
@@ -347,8 +417,15 @@ class CityLearnDecPOMDPEnv(ParallelEnv):
         if array.size == self.num_agents:
             return array
 
-        scalar = float(array.mean()) if array.size > 0 else 0.0
-        return np.full(self.num_agents, scalar, dtype=np.float32)
+        # Audit 2026-12-04: a reward of another size is only legitimate for a central agent (one scalar for the
+        # district); otherwise broadcasting the mean hid a reward function that did not return one value per agent.
+        base = getattr(self.env, "unwrapped", self.env)
+        if bool(getattr(base, "central_agent", False)) and array.size == 1:
+            return np.full(self.num_agents, float(array[0]), dtype=np.float32)
+        raise ValueError(
+            f"reward function returned {array.size} values for {self.num_agents} agents; only a central agent "
+            "may return one scalar"
+        )
 
     def _aggregate_rewards(self, individual_rewards: np.ndarray) -> Dict[str, float]:
         if self.reward_aggregation == "individual":
@@ -372,6 +449,55 @@ class CityLearnDecPOMDPEnv(ParallelEnv):
             for agent in self.possible_agents
         }
 
+    def applied_actions(self, agent: str) -> np.ndarray:
+        """Action the building really applied at the last step, after the SOC, charger, nominal power and
+        thermostat limits, in the order of the building's action_names (audit 2026-12-04, for the training trace).
+
+        Each value is the delivered electric power over the equipment's own scale, as a fraction in the action
+        range: BESS = its electricity consumption / (nominal power x hours); air conditioning = cooling device
+        consumption / (nominal power x hours); charger = its consumption / (max charging power x hours) when
+        charging and / (max discharging power x hours) when discharging. Exposed in step() infos as
+        ``applied_action``. Other equipment (storage tanks, washing machines) reports NaN.
+        """
+        core = getattr(self.env, "unwrapped", self.env)
+        buildings = getattr(core, "buildings", None)
+        if not buildings or self._agent_index[agent] >= len(buildings):
+            return np.full(self._action_spaces[agent].shape, np.nan, dtype=np.float32)   # not a CityLearn core env
+        building = buildings[self._agent_index[agent]]
+        t = int(getattr(self, "_applied_step", max(int(getattr(core, "time_step", 1)) - 1, 0)))
+        hours = float(getattr(core, "seconds_per_time_step", 3600.0)) / 3600.0
+        if not hasattr(building, "active_actions"):
+            return np.full(self._action_spaces[agent].shape, np.nan, dtype=np.float32)
+        chargers = {c.charger_id: c for c in (getattr(building, "electric_vehicle_chargers", None) or [])}
+
+        def at(series):
+            values = np.asarray(series, dtype=float).reshape(-1)
+            return float(values[t]) if t < values.size else 0.0
+
+        out = []
+        for name in building.active_actions:
+            value = np.nan
+            if name == "electrical_storage":
+                power = float(getattr(building.electrical_storage, "nominal_power", 0.0) or 0.0)
+                value = at(building.electrical_storage.electricity_consumption) / (power * hours) if power > 0 else 0.0
+            elif name in ("cooling_device", "cooling_or_heating_device"):
+                power = float(getattr(building.cooling_device, "nominal_power", 0.0) or 0.0)
+                value = at(building.cooling_device.electricity_consumption) / (power * hours) if power > 0 else 0.0
+            elif name.startswith("electric_vehicle_storage_"):
+                charger = chargers.get(name[len("electric_vehicle_storage_"):])
+                if charger is not None:
+                    energy = at(charger.electricity_consumption)
+                    power = float(charger.max_charging_power if energy >= 0 else charger.max_discharging_power) or 0.0
+                    value = energy / (power * hours) if power > 0 else 0.0
+            out.append(float(np.clip(value, -1.0, 1.0)) if np.isfinite(value) else np.nan)
+        return np.asarray(out, dtype=np.float32)
+
+    def export_tariff_description(self) -> List[dict]:
+        """Export tariff in force per building: mode, ratio and provenance (citylearn.v3.export_tariff)."""
+        from citylearn.v3 import export_tariff
+        return [{"building": getattr(b, "name", str(i)), **export_tariff.describe(b)}
+                for i, b in enumerate(getattr(getattr(self.env, "unwrapped", self.env), "buildings", []) or [])]
+
     def _infos(self, info: Mapping, individual_rewards: np.ndarray) -> Dict[str, dict]:
         base_info = dict(info)
         team_reward = float(individual_rewards.mean()) if individual_rewards.size > 0 else 0.0
@@ -383,6 +509,7 @@ class CityLearnDecPOMDPEnv(ParallelEnv):
                 "individual_reward": float(individual_rewards[self._agent_index[agent]]),
                 "team_reward": team_reward,
                 "scenario": self.scenario,
+                "applied_action": self.applied_actions(agent),
             }
             for agent in self.possible_agents
         }

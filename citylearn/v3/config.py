@@ -8,7 +8,8 @@ from typing import Any, Dict, Tuple
 
 from citylearn.dec_pomdp import DEFAULT_17_BUILDING_EV_SCHEMA
 
-# Canonical MADRL campaign seed budget for this project (smoke/demos may use seed 0 only).
+# Inherited library default (audit 2026-12-04), NOT the campaign seeds: factura_v21 reads them from the parent's
+# configs/experiments/iquitos.yaml (development 901-903, confirmatory 1001-1012).
 N_SEEDS = 12
 SEEDS: Tuple[int, ...] = tuple(range(N_SEEDS))  # 0..11
 
@@ -41,7 +42,7 @@ class CityLearnV3ExperimentConfig:
     normalize_observations: bool = False
     backend_policy: str = "official_repository"
     use_citylearn_v2_kpis: bool = True
-    multiobjective_method: str = "TOPSIS"
+    multiobjective_method: str = "TOPSIS"   # inherited default; the campaign selection is uc3m/multicriteria (SPEC-015)
     marl_framework: str = "MARLlib"
     expose_all_citylearn_v2_kpis: bool = True
     citylearn_kwargs: Dict[str, Any] = field(default_factory=dict)
@@ -56,7 +57,7 @@ class CityLearnV3ExperimentConfig:
         default_factory=lambda: {
             "actor_lr": 1e-4,
             "critic_lr": 5e-4,
-            "gamma": 0.9999,
+            "gamma": 0.9999,   # inherited default; the campaign searches gamma in {0.99, 0.999} (configs/algorithms/native.yaml)
             "batch_size": 256,
             "replay_buffer_size": 1_000_000,
             "tau": 0.005,

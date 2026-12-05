@@ -45,8 +45,9 @@ def parse_args():
     parser.add_argument("--actor-lr", default=1.0e-4, type=float)
     parser.add_argument("--critic-lr", default=5.0e-4, type=float)
     parser.add_argument("--max-grad-norm", default=1.0, type=float)
-    parser.add_argument("--gamma", default=0.9999, type=float,
-                        help="Discount factor. Use 0.9999 for year-long (8760-step) episodes.")
+    parser.add_argument("--gamma", default=0.99, type=float,
+                        help="Discount factor; default 0.99, the authors' value and the lowest of the campaign grid "
+                             "(configs/algorithms/native.yaml hyperparameter_grid gamma [0.99, 0.999]; WP-ALG 2026-12-04).")
     parser.add_argument("--use-recurrent-policy", action="store_true",
                         help="Enable GRU recurrent policy in HARL for temporal sequence learning.")
     parser.add_argument("--action-aggregation", default="mean", choices=("mean", "prod"))

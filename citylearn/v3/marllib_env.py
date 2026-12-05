@@ -79,6 +79,8 @@ class CityLearnV3MARLlibEnv(MultiAgentEnv):
 
         scenario = env_config.pop("scenario", env_config.pop("map_name", None))
         scenario = None if scenario in {None, "citylearn_v3"} else str(scenario)
+        if scenario is None:   # audit 2026-12-04: no silent E1
+            raise ValueError("CityLearnV3MARLlibEnv needs env_config['scenario'] (E1, E2 or E3)")
         seed = env_config.pop("seed", None)
         normalize_observations = bool(env_config.pop("normalize_observations", True))
 
@@ -127,7 +129,18 @@ class CityLearnV3MARLlibEnv(MultiAgentEnv):
             low_default=-1.0,
             high_default=1.0,
         )
-        self.observation_space = spaces.Dict({"obs": self._obs_box})
+        # Audit 2026-12-04: the CTDE state (CityLearnDecPOMDPEnv.state(), with the critic-only day accumulators)
+        # is exposed as MARLlib's "state" entry, and every action goes through the common action grid
+        # (citylearn.v3.action_grid, SPEC-015 D-M3-7) like the native HAPPO/MATD3 adapters.
+        state_space = self.citylearn_v3.state_space
+        self._state_box = spaces.Box(low=np.asarray(state_space.low, dtype=np.float32),
+                                     high=np.asarray(state_space.high, dtype=np.float32), dtype=np.float32)
+        from citylearn.v3.action_grid import ActionGrid
+        core = getattr(self.citylearn_v3.env, "unwrapped", self.citylearn_v3.env)
+        names = list(getattr(core, "action_names", None) or [])
+        self.action_grid = ActionGrid([self.original_action_spaces[a] for a in self.agents],
+                                      action_names=names if len(names) == len(self.agents) else None)
+        self.observation_space = spaces.Dict({"obs": self._obs_box, "state": self._state_box})
         self.action_space = self._act_box
         self.observation_spaces = {
             agent: self.observation_space
@@ -144,7 +157,8 @@ class CityLearnV3MARLlibEnv(MultiAgentEnv):
 
     def step(self, action_dict: Mapping[str, np.ndarray]):
         actions = {
-            agent: self._unpad_action(agent, action_dict[agent])
+            agent: self.action_grid.round(self._agent_to_id[agent], self._unpad_action(agent, action_dict[agent]))
+            .astype(np.float32)
             for agent in action_dict
         }
         observations, rewards, terminations, truncations, infos = self.citylearn_v3.step(actions)
@@ -183,8 +197,9 @@ class CityLearnV3MARLlibEnv(MultiAgentEnv):
         }
 
     def _format_observations(self, observations: Mapping[str, np.ndarray]) -> Dict[str, Dict[str, np.ndarray]]:
+        state = np.asarray(self.citylearn_v3.state(), dtype=np.float32)
         return {
-            agent: {"obs": _pad_vector(observation, self._obs_box.shape[0])}
+            agent: {"obs": _pad_vector(observation, self._obs_box.shape[0]), "state": state}
             for agent, observation in observations.items()
         }
 

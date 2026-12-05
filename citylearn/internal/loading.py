@@ -30,6 +30,10 @@ if TYPE_CHECKING:
     from citylearn.citylearn import CityLearnEnv
 
 
+_EV_BATTERY_PASSTHROUGH = ('efficiency', 'loss_coefficient', 'capacity_loss_coefficient',
+                           'power_efficiency_curve', 'capacity_power_curve')
+
+
 @dataclass
 class LoadContext:
     """Lightweight holder for loading inputs."""
@@ -308,8 +312,12 @@ class CityLearnLoadingService:
         else:
             carbon_intensity = CarbonIntensity(np.zeros(energy_simulation.hour.shape[0], dtype='float32'), noise_std=noise_std)
 
+        export_pricing = None
         if building_schema.get('pricing', None) is not None:
             pricing = pd.read_csv(os.path.join(schema['root_directory'], building_schema['pricing']))
+            # SPEC-016 D-V6-69 (owner 2026-12-04): an optional explicit export price column (citylearn.v3.export_tariff).
+            export_pricing = (pricing.pop('electricity_export_pricing').to_numpy(dtype=float)
+                              if 'electricity_export_pricing' in pricing.columns else None)
             pricing = Pricing(**pricing.to_dict('list'), noise_std=noise_std)
         else:
             pricing = Pricing(
@@ -539,8 +547,28 @@ class CityLearnLoadingService:
 
         building.observation_space = building.estimate_observation_space()
         building.action_space = building.estimate_action_space()
-        # SPEC-016 D-V6-28: V2B behind the meter, EV discharge capped at the building's own demand
-        building._ev_discharge_to_demand = schema.get('electric_vehicle_discharge_limit') == 'building_demand'
+        # SPEC-016 D-V6-28 (V2B capped at the building's own demand, schema value ``building_demand``, trial14 and
+        # earlier) and D-V6-63 (owner, 2026-12-04: V2G with export, schema value ``physical``). Any of the two
+        # applies the physical limits of the EV discharge (building_ops._limit_ev_actions_physically).
+        mode = schema.get('electric_vehicle_discharge_limit')
+        building._ev_discharge_mode = mode
+        building._ev_discharge_to_demand = mode == 'building_demand'
+        # Export limit of the building's connection point (kW); None = no traceable value, declared in SPEC-016.
+        export_limit = schema.get('electric_vehicle_export_limit_kw')
+        building._ev_export_limit_kw = None if export_limit is None else float(export_limit)
+        # SPEC-016 D-V6-69 (owner 2026-12-04): export tariff with its provenance; the building entry overrides the root one. Without
+        # any, net billing at the purchase price (export_tariff.NET_BILLING_SOURCE, design assumption).
+        from citylearn.v3 import export_tariff
+        tariff = {**export_tariff.from_schema(schema.get('export_tariff')),
+                  **{k: v for k, v in export_tariff.from_schema(building_schema.get('export_tariff')).items()
+                     if v is not None}}
+        if export_pricing is not None:
+            source = (building_schema.get('export_tariff') or schema.get('export_tariff') or {}).get('series_source')
+            export_tariff.configure(building, series=export_pricing,
+                                    source=source or tariff.get('source') or
+                                    f"pricing column electricity_export_pricing of {building_schema['pricing']}")
+        elif tariff.get('ratio') is not None:
+            export_tariff.configure(building, ratio=tariff['ratio'], source=tariff.get('source'))
 
         return building
 
@@ -705,6 +733,11 @@ class CityLearnLoadingService:
             random_seed=schema['random_seed'],
             episode_tracker=episode_tracker,
             depth_of_discharge=depth_of_discharge,
+            # SPEC-016 D-V6-71 (audit 2026-12-04): the declared battery attributes (efficiency, loss_coefficient,
+            # capacity_loss_coefficient and the power/capacity curves) were ignored, so CityLearn drew them at
+            # random per seed (e.g. self-discharge 0.1-0.9 %/h). A missing attribute keeps CityLearn's default.
+            **{key: value for key, value in electric_vehicle_schema['battery']['attributes'].items()
+               if key in _EV_BATTERY_PASSTHROUGH and value is not None},
         )
 
         electric_vehicle_type = 'citylearn.citylearn.ElectricVehicle' if electric_vehicle_schema.get('type', None) is None else electric_vehicle_schema['type']

@@ -18,10 +18,13 @@ import matd3_exact_resume as exact
 from checkpoint_state import restore_owner_training_state, wrap_save_with_training_state
 from episode_resume import RESUME_FLAG
 from citylearn_v3_training_common import (
+    action_semantics,
+    critic_input_description,
     CityLearnOffPolicyVecEnv,
     FiniteTensorBoardWriter,
     add_common_citylearn_args,
     add_external_path,
+    append_algorithm_diagnostics,
     citylearn_v3_training_report,
     configure_torch_runtime,
     effective_matd3_per_policy_buffer_size,
@@ -53,8 +56,9 @@ def parse_args():
                         help="Author default, external/off-policy/offpolicy/config.py --lr.")
     parser.add_argument("--max-grad-norm", default=10.0, type=float,
                         help="Author default, external/off-policy/offpolicy/config.py --max_grad_norm.")
-    parser.add_argument("--gamma", default=0.9999, type=float,
-                        help="Discount factor. Use 0.9999 for year-long (8760-step) episodes.")
+    parser.add_argument("--gamma", default=0.99, type=float,
+                        help="Discount factor; default 0.99, the authors' value and the lowest of the campaign grid "
+                             "(configs/algorithms/native.yaml hyperparameter_grid gamma [0.99, 0.999]; WP-ALG 2026-12-04).")
     parser.add_argument("--train-interval", default=100, type=int,
                         help="Env steps between actor/critic updates; author default 100 "
                              "(external/off-policy/offpolicy/config.py --train_interval).")
@@ -84,6 +88,64 @@ def parse_args():
     return parser.parse_args()
 
 
+def matd3_episode_diagnostics(runner, *, training_episode: int, warmup_episodes: int) -> dict:
+    """Mean over the policies of the rollout diagnostics of one training episode (MADDPGPolicy)."""
+    per_policy = {p_id: policy.pop_rollout_diagnostics() for p_id, policy in sorted(runner.policies.items())}
+
+    def mean(key):
+        values = [row[key] for row in per_policy.values() if row.get(key) is not None]
+        return float(np.mean(values)) if values else None
+
+    return {
+        "algorithm": "MATD3", "phase": "train", "training_episode": int(training_episode),
+        "env_episode": int(warmup_episodes) + int(training_episode) - 1,
+        "actor_preactivation_norm_mean": mean("actor_preactivation_norm_mean"),
+        "actor_saturation_fraction": mean("actor_saturation_fraction"),
+        "exploration_out_of_bounds_fraction": mean("exploration_out_of_bounds_fraction"),
+        "trainer_num_updates": {k: int(v) for k, v in sorted(dict(runner.trainer.num_updates).items())},
+        "total_train_steps": int(runner.total_train_steps),
+        "per_policy": per_policy,
+    }
+
+
+def matd3_policy_info(env, get_dim_from_space, get_cent_act_dim) -> dict:
+    """Policy config of every building (off-policy MATD3Policy), with the real-output mask of its action map.
+
+    WP-ALG item 6 (owner 2026-12-04): the outputs with no equipment (D03) are 0 in every action the policy emits, so the
+    replay and the centralized critic never see noise on them (MADDPGPolicy real_action_mask).
+    """
+    action_map = env.adapter.continuous_action_map()
+    controlled = matd3_agent_policy_map(env.adapter.agents)
+    by_policy = {policy_id: agent for agent, policy_id in controlled.items()}
+    agent_index = {agent: index for index, agent in enumerate(env.adapter.agents)}
+    return {
+        policy_id: {
+            "cent_obs_dim": get_dim_from_space(env.share_observation_space[agent_index[agent]]),
+            "cent_act_dim": get_cent_act_dim(env.action_space),
+            "obs_space": env.observation_space[agent_index[agent]],
+            "share_obs_space": env.share_observation_space[agent_index[agent]],
+            "act_space": env.action_space[agent_index[agent]],
+            # The mask of the building this policy really controls (see matd3_agent_policy_map).
+            "real_action_mask": [0.0 if output["inert"] else 1.0 for output in action_map[agent]],
+        }
+        for policy_id, agent in by_policy.items()
+    }
+
+
+# D-M3-29(4): runner pairs agents with string-sorted policy_<i>; mask follows it.
+def matd3_agent_policy_map(agents) -> dict:
+    """The policy that acts for each building in the author's runner.
+
+    The policies are named policy_<agent index> (policy_mapping_fn), but MlpRunner sorts their names as strings
+    (base_runner.py ``self.policy_ids = sorted(...)``) and MPERunner pairs agent i with the i-th of them
+    (mpe_runner.py ``zip(self.agent_ids, self.policy_ids)``): with 14 buildings agent 2 acts with policy_10. Every
+    policy trains on the transitions of the agent it acts for, so the pairing is consistent; the per-building
+    real-action mask (WP-ALG item 6) must follow it (WP-ALG audit 2026-12-04, found by the evaluation parity test).
+    """
+    order = sorted(f"policy_{index}" for index in range(len(agents)))
+    return {agent: order[index] for index, agent in enumerate(agents)}
+
+
 def main() -> int:
     args = parse_args()
     ensure_project_paths()
@@ -110,12 +172,12 @@ def main() -> int:
 
     # D-M3-14: --resume-exact continues from the verified episode checkpoint; the heuristic resume below is
     # disabled under it (and under --no-resume), so the configuration stays the whole attempt's.
+    # WP-ALG audit A1: the same arguments, learner code, environment code and dataset, or no exact resume.
+    exact_run = episode_resume.run_fingerprint(args)
+    exact_code = episode_resume.code_fingerprint(exact.ALGORITHM, args.schema_path)
     exact_checkpoint = None
     if args.resume_exact:
-        exact_checkpoint = episode_resume.load_episode_checkpoint(output_dir, algorithm=exact.ALGORITHM)
-        if exact_checkpoint is None:
-            raise episode_resume.EpisodeResumeError(
-                f"{RESUME_FLAG} requires {episode_resume.resume_root(output_dir)}/manifest.json")
+        exact_checkpoint = exact.load_checkpoint(output_dir, run=exact_run, code=exact_code)
         print(f"[matd3] exact resume from episode {exact_checkpoint['episode']}/{configured_episodes}", flush=True)
     resume_plan = discover_job_resume_plan(
         output_dir,
@@ -125,6 +187,7 @@ def main() -> int:
         allow_resume=bool(getattr(args, "resume", True)) and not args.resume_exact,
         output_root=training_output_root,
     )
+    episode_resume.refuse_heuristic_resume_with_providers(resume_plan)   # WP-ALG audit M4
     if resume_plan.get("active"):
         configured_episodes = int(resume_plan["remaining_episodes"])
         configured_num_env_steps = int(resume_plan["remaining_num_env_steps"])
@@ -224,16 +287,10 @@ def main() -> int:
         per_policy_buffer = max(int(os.environ.get(exact.TEST_BUFFER_FLOOR_ENV, "500")), cli_buffer)
     all_args.buffer_size = per_policy_buffer
 
-    policy_info = {
-        f"policy_{agent_id}": {
-            "cent_obs_dim": get_dim_from_space(env.share_observation_space[agent_id]),
-            "cent_act_dim": get_cent_act_dim(env.action_space),
-            "obs_space": env.observation_space[agent_id],
-            "share_obs_space": env.share_observation_space[agent_id],
-            "act_space": env.action_space[agent_id],
-        }
-        for agent_id in range(env.num_agents)
-    }
+    # WP-ALG item 6 (owner 2026-12-04): the outputs with no equipment (D03) are 0 in every action the policy emits,
+    # so the replay and the centralized critic never see noise on them (MADDPGPolicy real_action_mask).
+    action_map = env.adapter.continuous_action_map()
+    policy_info = matd3_policy_info(env, get_dim_from_space, get_cent_act_dim)
     obs_shape = env.observation_space[0].shape
     share_obs_shape = env.share_observation_space[0].shape
     if not obs_shape or not share_obs_shape:
@@ -288,6 +345,9 @@ def main() -> int:
     }
 
     matd3_resuming = bool(resume_plan.get("active"))
+    # WP-ALG item 8: the random warm-up episodes the runner simulates in its constructor are tagged "warmup" on the
+    # supervised environment, so the supervision gate can leave them out; training episodes are "train".
+    env.adapter.set_training_phase("warmup")
     if exact_checkpoint is not None:
         # The warm-up's transitions come back with the replay chunks: the restored run does not simulate it.
         class _ExactResumeRunner(MPERunner):
@@ -298,6 +358,17 @@ def main() -> int:
         runner = _ExactResumeRunner(config=config)
     else:
         runner = MPERunner(config=config)
+    env.adapter.set_training_phase("train")
+    if exact_checkpoint is not None:
+        stored_counters = exact_checkpoint["counters"]
+        warmup_episodes = int(stored_counters["env_resets"]) - int(exact_checkpoint["episode"]) - 1
+    else:
+        # The first reset opens the first warm-up episode and every warm-up episode ends with one more reset.
+        warmup_episodes = max(0, env_resets["count"] - 1)
+        for index in range(warmup_episodes):
+            append_algorithm_diagnostics(output_dir, {
+                "algorithm": "MATD3", "phase": "warmup", "env_episode": index, "warmup_episode": index + 1,
+                "training_episode": None, "action_source": "uniform_random"})
     replay_tracker = exact.ReplayTracker(runner)
     if hasattr(runner, "writter"):
         finite_writer = FiniteTensorBoardWriter(
@@ -387,8 +458,9 @@ def main() -> int:
         episode_resume.save_episode_checkpoint(
             output_dir, algorithm=exact.ALGORITHM, episode=0, modules=exact.policy_modules(runner),
             optimizer_specs=matd3_optimizer_specs,
-            counters=exact.runner_counters(runner, replay_tracker, episode=0, env_resets=env_resets["count"],
-                                           chunk_sizes=chunk_sizes),
+            counters={**exact.runner_counters(runner, replay_tracker, episode=0, env_resets=env_resets["count"],
+                                              chunk_sizes=chunk_sizes),
+                      **episode_resume.fingerprint_counters(exact_run, exact_code)},
             replay_chunk=replay_tracker.chunk(warmup=True),
             replay_keep_last=exact.keep_last(chunk_sizes, all_args.buffer_size))
     total_num_steps = int(runner.total_env_steps)
@@ -417,12 +489,19 @@ def main() -> int:
         "cuda": all_args.cuda,
         "gpu_runtime": gpu_runtime,
         "algorithm_family": "MADRL",
-        "ctde_share_observation": "padded_joint_observation",
+        # WP-ALG audit M2/M5: the critic reads CityLearnDecPOMDPEnv.state() (share_observation), not the padded
+        # joint observation; and how an output becomes the simulator's action.
+        **critic_input_description(env.adapter),
+        **action_semantics("MATD3", env.adapter),
         "reward_function": "citylearn.v3.reward.CityLearnV3MADRLRewardFunction",
         "reward_profile": "MATD3",
         "reward_metadata": env.adapter.reward_metadata,
         # D03: padded continuous outputs, the equipment each drives and the inert ones.
-        "continuous_action_map": env.adapter.continuous_action_map(),
+        "continuous_action_map": action_map,
+        "real_action_mask": "padded_outputs_zero_in_every_action",
+        "agent_policy_map": matd3_agent_policy_map(env.adapter.agents),
+        "warmup_episodes": warmup_episodes,
+        "algorithm_diagnostics": "data/algorithm_diagnostics.jsonl",
         "finite_optimizer_step_guard": finite_optimizer_guard,
         "job_resume": resume_plan,
         "training_state_resume": training_state_resume,
@@ -448,6 +527,9 @@ def main() -> int:
                 replay_tracker.start_episode()
                 total_num_steps = runner.run()
                 exact_episode += 1
+                # WP-ALG item 9: actor output evidence of this training episode (before its checkpoint).
+                append_algorithm_diagnostics(output_dir, matd3_episode_diagnostics(
+                    runner, training_episode=exact_episode, warmup_episodes=warmup_episodes))
                 if write_exact_checkpoints:
                     # D-M3-14: after run() wrote this episode's series, logs and models.
                     chunk_sizes.append(min(int(next(iter(replay_tracker.inserted.values()))),
@@ -456,8 +538,9 @@ def main() -> int:
                         episode_resume.save_episode_checkpoint(
                             output_dir, algorithm=exact.ALGORITHM, episode=exact_episode,
                             modules=exact.policy_modules(runner), optimizer_specs=matd3_optimizer_specs,
-                            counters=exact.runner_counters(runner, replay_tracker, episode=exact_episode,
-                                                           env_resets=env_resets["count"], chunk_sizes=chunk_sizes),
+                            counters={**exact.runner_counters(runner, replay_tracker, episode=exact_episode,
+                                                              env_resets=env_resets["count"], chunk_sizes=chunk_sizes),
+                                      **episode_resume.fingerprint_counters(exact_run, exact_code)},
                             replay_chunk=replay_tracker.chunk(),
                             replay_keep_last=exact.keep_last(chunk_sizes, all_args.buffer_size))
                     except Exception as resume_exc:  # noqa: BLE001 - keep training (SPEC-015 D-M3-23, as MAAC)

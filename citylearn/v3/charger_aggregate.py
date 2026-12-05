@@ -60,17 +60,27 @@ class ChargerClassAggregator:
             row = names[i]
             self.keep.append(np.array([j for j, n in enumerate(row) if 'charger' not in n], dtype=int))
             declared = (schema_buildings.get(building.name) or {}).get('chargers') or {}
+            # SPEC-017 (audit 2026-12-04): the class and the capacity come from the charger hardware and the
+            # vehicle definitions of the schema, never from the B{:02d}_ / <id>_<class>_ naming of iquitos_v6.
+            vehicle_defs = self.base.schema.get('electric_vehicles_def') or {}
+            evs = {ev.name: ev for ev in getattr(self.base, 'electric_vehicles', [])}
             groups: Dict[str, list] = {}
+            served: Dict[str, set] = {}
             for charger in building.electric_vehicle_chargers or []:
                 hardware = (declared.get(charger.charger_id) or {}).get('hardware') or {}
-                kind = hardware.get('vehicle_class') or charger.charger_id.split('_')[1]
+                users = {str(v) for v in charger.charger_simulation.electric_vehicle_id
+                         if isinstance(v, str) and v.strip() not in ('', 'nan')}
+                classes = {(vehicle_defs.get(name) or {}).get('vehicle_class') for name in users} - {None}
+                kind = hardware.get('vehicle_class') or (classes.pop() if len(classes) == 1 else 'all')
                 groups.setdefault(kind, []).append(charger)
+                served.setdefault(kind, set()).update(users)
             self.groups.append(groups)
-            evs = {ev.name: ev for ev in getattr(self.base, 'electric_vehicles', [])}
-            prefix = f"B{int(building.name.split('_')[-1]):02d}_" if building.name.split('_')[-1].isdigit() else ''
             caps = {}
             for kind in groups:
-                own = [float(ev.battery.capacity) for name, ev in evs.items() if name.startswith(f'{prefix}{kind}_')]
+                own = [float(evs[name].battery.capacity) for name in served.get(kind, ()) if name in evs]
+                if not own:
+                    own = [float(evs[name].battery.capacity) for name, d in vehicle_defs.items()
+                           if name in evs and (d or {}).get('vehicle_class') == kind]
                 caps[kind] = max(own) if own else max((float(ev.battery.capacity) for ev in evs.values()), default=1.0)
             self.capacity.append(caps)
 

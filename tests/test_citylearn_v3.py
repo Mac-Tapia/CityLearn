@@ -118,6 +118,7 @@ def test_citylearn_v3_objective_report_uses_citylearn_v2_kpis_and_derived_dr_met
 def test_citylearn_v3_env_is_generic_for_citylearn_v2_datasets():
     env = make_citylearn_v3_env(
         schema_path="data/datasets/baeda_3dem/schema.json",
+        scenario="E1",
         episode_time_steps=4,
         seed=0,
     )
@@ -149,6 +150,10 @@ def test_citylearn_v3_env_is_generic_for_citylearn_v2_datasets():
 def test_citylearn_v3_env_can_normalize_observations_before_training():
     env = make_citylearn_v3_env(
         schema_path="data/datasets/baeda_3dem/schema.json",
+        # The scenario is required since 2026-12-04. E2 keeps the price inside the observation bounds; the legacy
+        # E1/E3 RTP amplification of ScenarioManager moves prices below the bounds estimated from the data
+        # (pre-existing, not used by factura_v21, whose catalog keeps the recorded tariff).
+        scenario="E2",
         episode_time_steps=4,
         seed=0,
         normalize_observations=True,

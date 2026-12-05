@@ -16,8 +16,13 @@ from citylearn.v3 import thermal as th
 
 CRITERIA = {'monthly': {'nmbe_pct': 5.0, 'cvrmse_pct': 15.0},
             'hourly': {'nmbe_pct': 10.0, 'cvrmse_pct': 30.0}}
-BOUNDS = {'envelope_w_m2k': (0.05, 25.0), 'solar_aperture_fraction': (0.0, 0.5)}
-START = (1.5, 0.05)
+# Audit 2026-12-04 (SPEC-016 D-V6-65): these are only the library defaults (P10-P90 of the envelope identified on
+# 20 measured air-conditioned zones of the tropical analogue CU-BEMS, Bangkok, CC BY 4.0;
+# docs/audits/validacion_5r1c_cubems_20261108/README.md). A dataset build passes its own bounds, read with their
+# citation from a declared file (tools/dataset/thermal_envelope_bounds.yaml), through ``bounds=``; the bounds and
+# their source are published in the calibration statistics. A fit at a bound is published (statistics.at_bound).
+BOUNDS = {'envelope_w_m2k': (0.33, 2.66), 'solar_aperture_fraction': (0.0, 0.5), 'conditioned_fraction': (0.005, 1.0)}
+START = (0.69, 0.05)   # envelope at the CU-BEMS median
 FIELDS = ('theta_e', 'rh_e', 'irradiance_w_m2', 'electric_gain_w', 'occupants')
 
 
@@ -63,8 +68,27 @@ class CalibrationResult:
     simulated_kwh: np.ndarray = None
 
 
+def resolve_bounds(bounds: dict = None) -> dict:
+    """The library BOUNDS overridden by ``bounds`` ({name: (low, high)}); a low above its high is refused."""
+    merged = dict(BOUNDS)
+    for name, pair in (bounds or {}).items():
+        if name not in BOUNDS:
+            raise ValueError(f'unknown calibration bound {name!r}; expected one of {sorted(BOUNDS)}')
+        low, high = (float(v) for v in pair)
+        if not low < high:
+            raise ValueError(f'calibration bound {name!r} needs low < high, got {pair!r}')
+        merged[name] = (low, high)
+    return merged
+
+
+def _start(value: float, low: float, high: float) -> float:
+    """The library start when it lies strictly inside the bounds, else the middle of the declared interval
+    (D-V6-65: with 1.0-9.0 W/m2K the CU-BEMS median start 0.69 is outside, so the fit starts at 5.0)."""
+    return float(value) if low < value < high else float(0.5*(low + high))
+
+
 def calibrate(*, target_kwh, inputs: th.ThermalInputs, month, train, floor_area_m2: float, ventilation_m3_s: float,
-              mass_class: str, set_point: float, w_in: float) -> CalibrationResult:
+              mass_class: str, set_point: float, w_in: float, bounds: dict = None) -> CalibrationResult:
     """Least squares on the training hours; the validation is on the out-of-sample hours (``~train``)."""
     from scipy.optimize import least_squares
 
@@ -80,8 +104,10 @@ def calibrate(*, target_kwh, inputs: th.ThermalInputs, month, train, floor_area_
         sim = simulate_cooling_kwh(inputs=cut, envelope_w_m2k=x[0], solar_aperture_fraction=x[1], **kwargs)
         return (sim - target[:last])[train[:last]]/scale
 
-    low, high = zip(*(BOUNDS[k] for k in ('envelope_w_m2k', 'solar_aperture_fraction')))
-    fit = least_squares(residuals, x0=np.array(START), bounds=(np.array(low), np.array(high)), x_scale='jac')
+    limits = resolve_bounds(bounds)
+    low, high = zip(*(limits[k] for k in ('envelope_w_m2k', 'solar_aperture_fraction')))
+    x0 = np.array([_start(v, lo, hi) for v, lo, hi in zip(START, low, high)])
+    fit = least_squares(residuals, x0=x0, bounds=(np.array(low), np.array(high)), x_scale='jac')
     envelope, aperture = (float(v) for v in fit.x)
     simulated = simulate_cooling_kwh(inputs=inputs, envelope_w_m2k=envelope, solar_aperture_fraction=aperture,
                                      **kwargs)
@@ -93,7 +119,7 @@ def calibrate(*, target_kwh, inputs: th.ThermalInputs, month, train, floor_area_
                              simulated_kwh=simulated)
 
 
-FRACTION_BOUNDS = (0.005, 1.0)
+FRACTION_BOUNDS = BOUNDS['conditioned_fraction']   # 1.0 is physical (the whole roofed area)
 FRACTION_START = 0.3
 
 
@@ -117,7 +143,8 @@ def zone_inputs(inputs: th.ThermalInputs, fraction: float, last: int = None) -> 
 
 def calibrate_conditioned_zone(*, target_kwh, inputs: th.ThermalInputs, month, train, floor_area_m2: float,
                                ventilation_m3_s: float, mass_class: str, set_point: float,
-                               w_in: float, heat_capacity_factor: float = 1.0) -> ZoneCalibration:
+                               w_in: float, heat_capacity_factor: float = 1.0, bounds: dict = None,
+                               bounds_source: dict = None) -> ZoneCalibration:
     """Fit envelope, solar aperture and conditioned fraction on the training hours (D-V6-53). The ASHRAE
     Guideline 14 statistics against the target are reported, not used as a gate: the target is a model."""
     from scipy.optimize import least_squares
@@ -134,17 +161,23 @@ def calibrate_conditioned_zone(*, target_kwh, inputs: th.ThermalInputs, month, t
                                     ventilation_m3_s=ventilation_m3_s*fraction, mass_class=mass_class,
                                     set_point=set_point, w_in=w_in, heat_capacity_factor=heat_capacity_factor)
 
-    low = np.array([BOUNDS['envelope_w_m2k'][0], BOUNDS['solar_aperture_fraction'][0], FRACTION_BOUNDS[0]])
-    high = np.array([BOUNDS['envelope_w_m2k'][1], BOUNDS['solar_aperture_fraction'][1], FRACTION_BOUNDS[1]])
+    limits = resolve_bounds(bounds)
+    names = ('envelope_w_m2k', 'solar_aperture_fraction', 'conditioned_fraction')
+    low = np.array([limits[k][0] for k in names])
+    high = np.array([limits[k][1] for k in names])
+    x0 = np.array([_start(v, lo, hi) for v, lo, hi in zip((*START, FRACTION_START), low, high)])
     fit = least_squares(lambda x: (simulate(x, last) - target[:last])[train[:last]]/scale,
-                        x0=np.array([*START, FRACTION_START]), bounds=(low, high), x_scale='jac')
+                        x0=x0, bounds=(low, high), x_scale='jac')
     simulated = simulate(fit.x)
     statistics = {'train': criteria(target, simulated, month, train),
                   'test': criteria(target, simulated, month, ~train) if (~train).any() else None,
                   'criteria': CRITERIA, 'gate': False,
-                  'at_bound': [name for name, v, lo, hi in zip(('envelope_w_m2k', 'solar_aperture_fraction',
-                                                                 'conditioned_fraction'), fit.x, low, high)
-                               if np.isclose(v, lo) or np.isclose(v, hi)]}
+                  'bounds': {k: list(limits[k]) for k in names}, 'bounds_source': bounds_source or {},
+                  'at_bound': [name for name, v, lo, hi in zip(names, fit.x, low, high)
+                               if np.isclose(v, lo) or np.isclose(v, hi)],
+                  'at_bound_side': {name: ('low' if np.isclose(v, lo) else 'high')
+                                    for name, v, lo, hi in zip(names, fit.x, low, high)
+                                    if np.isclose(v, lo) or np.isclose(v, hi)}}
     envelope, aperture, fraction = (float(v) for v in fit.x)
     return ZoneCalibration(envelope_w_m2k=envelope, solar_aperture_fraction=aperture, conditioned_fraction=fraction,
                            statistics=statistics)
