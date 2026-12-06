@@ -2,6 +2,7 @@
 #   D-V6-50: cost axis in thirds with the bill demand charge
 #   D-V6-69: the exported energy is paid the export price (generation component), never the purchase price
 #   D-V6-98: the public grid is observed; its export price of the step is a local observation (bill_export_usd_kwh)
+#   D-V6-101: on a held-out split the observation bounds are the ones fitted on train
 """Bill state of each building for the v3 reward and observations (SPEC-016 D-V6-8, FR-016.7 and FR-016.10).
 
 The dataset ships one ``bill_tariff_Building_<b>.csv`` per building (columns ``energy_usd_kwh``,
@@ -81,6 +82,17 @@ class BillTracker:
                                  if len(b.electricity_export_pricing) else 0.0,
                                  float(np.nanmax(t['energy_usd_kwh'])), 1e-9)
                              for b, t in zip(self.base.buildings, tables)]
+        self.demand_bound = [float(np.max(t['demand_usd_kw_month'])) for t in tables]
+        # SPEC-016 D-V6-101 (audit 2026-12-05, I1): a held-out split reuses the bounds fitted on train
+        # (citylearn.v3.reward.frozen_baseline_references), so its tariff never rescales the observation.
+        from citylearn.v3.reward import _FROZEN_BASELINE_REFERENCES
+        frozen = _FROZEN_BASELINE_REFERENCES.get("refs") or {}
+        for key, attribute in (('bill_export_bound', 'export_bound'), ('bill_demand_bound', 'demand_bound')):
+            values = frozen.get(key)
+            if values is not None:
+                if len(values) != len(tables):
+                    raise ValueError(f'frozen {key} covers {len(values)} buildings, the split has {len(tables)}')
+                setattr(self, attribute, [float(v) for v in values])
 
     def _export_price(self, index: int, t: int) -> float:
         """Export price of episode step t (the building's series is cut to the episode, like CityLearn's)."""
@@ -168,8 +180,7 @@ class BillTracker:
     def bounds(self, index: int, normalized: bool):
         if normalized:
             return [1.0]*len(FIELDS)
-        return [self.peak_bound[index], 1.0, float(np.max(self.tables[index]['demand_usd_kw_month'])),
-                self.export_bound[index]]
+        return [self.peak_bound[index], 1.0, self.demand_bound[index], self.export_bound[index]]
 
     def observe(self, index: int, t: int, normalized: bool) -> List[float]:
         row = self.fields(index, t)

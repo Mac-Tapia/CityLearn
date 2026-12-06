@@ -175,7 +175,7 @@ class CityLearnDecPOMDPEnv(ParallelEnv):
             for i in range(len(self.possible_agents)):
                 if hasattr(reward_function, "peak_debt_bound"):
                     self._debt_high.append(float(reward_function.peak_debt_bound(
-                        i, float(np.max(self._bill.tables[i]["demand_usd_kw_month"])), self._bill.peak_bound[i],
+                        i, float(self._bill.demand_bound[i]), self._bill.peak_bound[i],
                         n_steps)))
                 else:
                     self._debt_high.append(1.0)
@@ -291,7 +291,23 @@ class CityLearnDecPOMDPEnv(ParallelEnv):
         day_max, day_mean, step = reward_function.day_state()
         scale = self._flex_scale(reward_function, day_max)
         steps = float(reward_function._steps_per_day())
-        return np.asarray([day_max / scale, day_mean / scale, min(step / steps, 1.0)], dtype=np.float32)
+        # SPEC-016 D-V6-101, audit 2026-12-05 (M3): the accumulators the next step's reward reads, 0 when that step opens a day (the
+        # rule of GRID_FIELDS), bounded to the state space (10, 10, 1) like every other dimension.
+        if hasattr(reward_function, "observed_grid_state"):
+            _, seen_max, seen_mean = reward_function.observed_grid_state(self._next_hour())
+            if seen_max == 0.0 and seen_mean == 0.0 and day_max > 0.0:
+                day_max, day_mean, step = 0.0, 0.0, 0
+        values = np.asarray([day_max / scale, day_mean / scale, min(step / steps, 1.0)], dtype=np.float32)
+        return np.clip(values, 0.0, np.asarray([10.0, 10.0, 1.0], dtype=np.float32))
+
+    def _next_hour(self):
+        """Hour of the step the next action applies to (None without buildings)."""
+        core = unwrap_citylearn_core_env(self.env)
+        buildings = getattr(core, "buildings", None) or []
+        if not buildings:
+            return None
+        hours = np.asarray(buildings[0].energy_simulation.hour, dtype=float)
+        return float(hours[min(int(core.time_step), hours.size - 1)]) if hours.size else None
 
     @staticmethod
     def _flex_scale(reward_function, fallback: float) -> float:
@@ -305,14 +321,18 @@ class CityLearnDecPOMDPEnv(ParallelEnv):
     # district, as the flexibility terms of the next step read it (CityLearnV3MADRLRewardFunction.observed_grid_state):
     # the coincident district net power of the last step (signed, the ramp reference), the max|P| and the mean|P| of
     # the day so far (0 when the next step opens a day). In units of the uncontrolled mean daily peak, bounded to
-    # [-10, 10] and [0, 10] (the critic extras' bound; over 1 when normalized). One meter at the connection point
-    # measures them in the field (SPEC-019 D-19.6, one MADRL team per connection point). They make the shared
+    # [-10, 10] and [0, 10] (the critic extras' bound); normalized, the power is (x / 10 + 1) / 2 and the day values
+    # are over 10, all in [0, 1]. One meter at the connection point measures them in the field (SPEC-019 D-19.6, one MADRL team per connection point). They make the shared
     # flexibility terms Markovian for every actor and for MAAC's critic, which reads the agents' observations.
     GRID_FIELDS = ("grid_district_net_power", "grid_day_max_abs_power", "grid_day_mean_abs_power")
     GRID_BOUND = 10.0
 
     def _grid_bounds(self) -> Tuple[np.ndarray, np.ndarray]:
-        bound = 1.0 if self._bill_normalized else self.GRID_BOUND
+        # SPEC-016 D-V6-101, audit 2026-12-05 (B1): normalized observations live in [0, 1] (the training adapter clips them there), so
+        # the signed district power is encoded as (x / GRID_BOUND + 1) / 2: 0.5 is no exchange, below 0.5 export.
+        if self._bill_normalized:
+            return np.zeros(3, dtype=np.float32), np.ones(3, dtype=np.float32)
+        bound = self.GRID_BOUND
         return (np.asarray([-bound, 0.0, 0.0], dtype=np.float32), np.asarray([bound, bound, bound], dtype=np.float32))
 
     def _with_grid_space(self, space: spaces.Box) -> spaces.Box:
@@ -326,17 +346,12 @@ class CityLearnDecPOMDPEnv(ParallelEnv):
     def _grid_observation(self) -> np.ndarray:
         core = unwrap_citylearn_core_env(self.env)
         reward_function = getattr(core, "reward_function", None)
-        next_hour = None
-        buildings = getattr(core, "buildings", None) or []
-        if buildings:
-            hours = np.asarray(buildings[0].energy_simulation.hour, dtype=float)
-            if hours.size:
-                next_hour = float(hours[min(int(core.time_step), hours.size - 1)])
-        last, day_max, day_mean = reward_function.observed_grid_state(next_hour)
+        last, day_max, day_mean = reward_function.observed_grid_state(self._next_hour())
         scale = self._flex_scale(reward_function, day_max)
         values = np.asarray([last, day_max, day_mean], dtype=np.float64) / scale
         if self._bill_normalized:
             values = values / self.GRID_BOUND
+            values[0] = (values[0] + 1.0) / 2.0
         low, high = self._grid_bounds()
         return np.clip(values, low, high).astype(np.float32)
 

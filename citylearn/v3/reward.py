@@ -47,10 +47,26 @@ team_mean common payoff.
 """
 from typing import Any, List, Mapping, Optional, Sequence, Tuple, Union
 
+import contextlib
+import copy
 import numpy as np
 
 from citylearn.data import ZERO_DIVISION_PLACEHOLDER
 from citylearn.reward_function import Electric_Vehicles_Reward_Function
+
+# SPEC-016 D-V6-101: references fitted on the training split, installed by frozen_baseline_references().
+_FROZEN_BASELINE_REFERENCES: dict = {"refs": None}
+
+
+@contextlib.contextmanager
+def frozen_baseline_references(refs):
+    """Serve train-fitted v3 reward references to every reward built inside the block (None: no override)."""
+    previous = _FROZEN_BASELINE_REFERENCES["refs"]
+    _FROZEN_BASELINE_REFERENCES["refs"] = copy.deepcopy(dict(refs)) if refs else None
+    try:
+        yield
+    finally:
+        _FROZEN_BASELINE_REFERENCES["refs"] = previous
 
 CITYLEARN_V3_HIERARCHY_LEVELS = {
     "primary": 0.60,
@@ -192,7 +208,7 @@ CITYLEARN_V3_REWARD_PROFILE_VERSION = "thesis_indicators_v9"   # D-V6-97: CO2 ax
 # term -> (axis, thesis indicator / CityLearn KPI, source, status). Subweights per axis
 # live in the profile (flex_subweights, carbon_subweights, cost_subweights).
 CITYLEARN_V3_REWARD_TERMS = {
-    "daily_peak": ("flex", "peak_average", "tesis Tabla 2.1 D-VD.1 Dim1 (~553); increment of the daily max|P| (the v3 KPI definition; evaluate_v2 uses signed P)", "defined"),
+    "daily_peak": ("flex", "peak_average", "tesis Tabla 2.1 D-VD.1 Dim1 (~553); increment of the daily max|P| (the v3 KPI definition; the fork's evaluate_v2 uses |P| too since D-V6-64, upstream CityLearn signed P)", "defined"),
     "ramp": ("flex", "ramping_average", "tesis D-VD.1 Dim2 (~558); |P(t)-P(t-1)| both directions, linear since 2026-12-04 (cap2 §2.2.8 wrote beta1*(dP)^2)", "defined"),
     "load_factor": ("flex", "one_minus_load_factor_average", "tesis D-VD.1 Dim3 (~563); exact daily increment of 1-mean|P|/max|P|", "defined"),
     "dso_excess": ("flex", "dso_excess", "cap2.md:345-349 r^(3) beta2 term max(0, P_com - P_lim_DSO)^2; P_lim_DSO has no value in the repository", "pending_owner"),
@@ -547,6 +563,15 @@ class CityLearnV3MADRLRewardFunction(Electric_Vehicles_Reward_Function):
             "carbon_district_weight": [n * c / carbon_total if carbon_total > eps else 1.0 for c in carbon_refs],
             "cost_district_weight": [n * c / cost_total if cost_total > eps else 1.0 for c in cost_refs],
         }
+        frozen = _FROZEN_BASELINE_REFERENCES.get("refs")
+        if frozen is not None:
+            # SPEC-016 D-V6-101 (audit 2026-12-05, I1): a held-out split reuses the references fitted on train, so a
+            # physical value is scaled alike in every split (grid fields, debt, its spread cap) and nothing is fitted
+            # on held-out data. Only the episode length is the loaded one.
+            if len(frozen.get("cost_term") or []) != n:
+                raise ValueError(f"frozen baseline references cover {len(frozen.get('cost_term') or [])} buildings, "
+                                 f"the loaded split has {n}")
+            self._baseline_refs = {**copy.deepcopy(frozen), "steps": int(length), "frozen_from": "train"}
         return dict(self._baseline_refs)
 
     def _hours_per_step(self) -> float:
