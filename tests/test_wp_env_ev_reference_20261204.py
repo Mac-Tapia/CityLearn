@@ -1,6 +1,7 @@
 """SPEC-016 D-V6-70 finding of 2026-12-04: the analytic unmanaged-EV reference equals the simulation.
 
-The uc3m no-control reference (every EV action +1, BESS 0) charged 33.24 kWh in Building_2 against 26.21 kWh of
+Found on trial14 (retired; the checks now run on a synthetic precomputed schedule written by the test):
+the uc3m no-control reference (every EV action +1, BESS 0) charged 33.24 kWh in Building_2 against 26.21 kWh of
 ``citylearn.v3.baseline.uncontrolled_ev_charging``. Three causes, each checked here:
 1. the reference left out the standby loss, and a dataset written before D-V6-71 carries CityLearn's random
    loss_coefficient (0.0071/h on trial14), recharged at every connected hour;
@@ -17,23 +18,44 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 
-ROOT = Path(__file__).resolve().parents[2]
-TRIAL14 = ROOT/'data/campaigns/iquitos_v6_trial14/dataset'
 STEPS = 48
+_QUEUE_TESTS = Path(__file__).resolve().parent/'test_ev_online_queue_20261205.py'
 
 
-def _env(building: str):
-    if not (TRIAL14/'schema.json').exists():
-        pytest.skip('Iquitos dataset not in this checkout')
+def _write_schema(root: Path, loss: float) -> dict:
+    """A synthetic precomputed (offline) schedule, written by the test itself so that it always runs (owner 2026-12-05:
+    nothing is skipped; the trial14 dataset these checks used is retired). One moto socket serves moto_01 every day
+    (incoming at 7, connected 8..17 with its trip on the connection row); a second one serves moto_02 incoming at row 0
+    and connected at row 1, the case of the D-V6-70 finding; the pickup socket stays away."""
+    import importlib.util
+    import pandas as pd
+    spec = importlib.util.spec_from_file_location('ev_queue_schema', _QUEUE_TESTS)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    schema = module.write_schema(root, motos=2, steps=STEPS)
+    schema['electric_vehicle_queue'] = None                    # precomputed schedule, not the online queue
+    for ev in schema['electric_vehicles_def'].values():
+        ev['battery']['attributes']['loss_coefficient'] = loss  # standby loss recharged while connected
+    def write(name, sessions):
+        path = root/f'charger_{name}.csv'
+        frame = pd.read_csv(path)
+        for ev, incoming, connect, leave, trip in sessions:
+            if incoming is not None:
+                frame.loc[incoming, ['electric_vehicle_charger_state', 'electric_vehicle_id']] = [2, ev]
+            for t in range(connect, leave):
+                frame.loc[t, ['electric_vehicle_charger_state', 'electric_vehicle_id', 'electric_vehicle_departure_time',
+                              'electric_vehicle_required_soc_departure']] = [1, ev, leave - t, 100.0]
+            frame.loc[connect, 'electric_vehicle_trip_kwh'] = trip
+        frame.to_csv(path, index=False)
+    write('moto_1', [('moto_01', 24*d + 7, 24*d + 8, 24*d + 18, 2.0) for d in range(STEPS//24)])
+    write('moto_2', [('moto_02', 0, 1, 6, 2.0), ('moto_02', 24 + 7, 24 + 8, 24 + 12, 1.5)])
+    (root/'schema.json').write_text(json.dumps(schema), encoding='utf-8')
+    return schema
+
+
+def _env(tmp_path, loss: float = 0.0):
     from citylearn.citylearn import CityLearnEnv
-    schema = json.loads((TRIAL14/'schema.json').read_text(encoding='utf-8'))
-    schema['root_directory'] = str(TRIAL14)
-    for name, entry in schema['buildings'].items():
-        entry['include'] = name == building
-    schema['simulation_start_time_step'] = 0
-    schema['simulation_end_time_step'] = STEPS - 1
-    schema['episode_time_steps'] = STEPS
-    return CityLearnEnv(schema, central_agent=False)
+    return CityLearnEnv(_write_schema(tmp_path/'ds', loss), central_agent=False)
 
 
 def _charge_everything(env):
@@ -44,10 +66,10 @@ def _charge_everything(env):
         env.step(action)
 
 
-@pytest.mark.parametrize('building', ['Building_2', 'Building_3', 'Building_17'])
-def test_the_simulated_unmanaged_charging_equals_the_analytic_reference(building):
+@pytest.mark.parametrize('loss', [0.0, 0.0071])           # lossless, and the 0.0071/h of the finding
+def test_the_simulated_unmanaged_charging_equals_the_analytic_reference(tmp_path, loss):
     from citylearn.v3.baseline import uncontrolled_ev_charging
-    env = _env(building)
+    env = _env(tmp_path, loss)
     _charge_everything(env)
     b, n = env.buildings[0], env.time_steps - 1
     simulated = np.asarray(b.chargers_electricity_consumption[:n], dtype=float)
@@ -58,8 +80,8 @@ def test_the_simulated_unmanaged_charging_equals_the_analytic_reference(building
     np.testing.assert_allclose(simulated, reference, rtol=1e-4, atol=2e-3)
 
 
-def test_a_vehicle_connected_at_row_1_arrives_with_its_trip_deducted():
-    env = _env('Building_3')
+def test_a_vehicle_connected_at_row_1_arrives_with_its_trip_deducted(tmp_path):
+    env = _env(tmp_path)
     env.reset()
     evs = {ev.name: ev for ev in env.electric_vehicles}
     checked = 0
@@ -71,7 +93,7 @@ def test_a_vehicle_connected_at_row_1_arrives_with_its_trip_deducted():
             battery = evs[ids[1]].battery
             assert float(battery.soc[0]) == pytest.approx(1.0 - trip/float(battery.capacity), abs=1e-4), ids[1]
             checked += 1
-    assert checked > 0, 'no vehicle connects at row 1 of Building_3: the check would be empty'
+    assert checked > 0, 'no vehicle connects at row 1: the check would be empty'
 
 
 def _charger(name, states, ids, trips, power=1.0):
