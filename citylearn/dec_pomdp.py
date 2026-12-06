@@ -203,6 +203,7 @@ class CityLearnDecPOMDPEnv(ParallelEnv):
     ) -> Tuple[Dict[str, np.ndarray], Dict[str, dict]]:
         if getattr(self, "_bill", None) is not None:
             self._bill.reset()
+        self._out_of_range = {}
         if seed is None and options is None:
             observations, info = self.env.reset()
         elif seed is None:
@@ -470,7 +471,37 @@ class CityLearnDecPOMDPEnv(ParallelEnv):
                 ]).astype(np.float32)
                 for agent, value in out.items()
             }
+        if self._bill_normalized:
+            out = self._clip_and_record(out)
         return out
+
+    # SPEC-016 D-V6-100 (audit 2026-12-05): the frozen normalizer declares out_of_range_policy 'clip_and_record'
+    # (uc3m splits.fit_normalizer), but CityLearn's min-max scaling does not clip, so a held-out value outside the
+    # train bounds reached the policy outside its observation space (electricity_pricing of 2024 at -0.67). With
+    # normalized observations every value is clipped to its declared space and recorded: the names clipped at the
+    # last step (infos 'observation_clipped') and the count per agent and name since reset (out_of_range_record).
+    def _clip_and_record(self, out: Dict[str, np.ndarray]) -> Dict[str, np.ndarray]:
+        clipped_now: Dict[str, List[str]] = {}
+        record = self.__dict__.setdefault("_out_of_range", {})
+        for agent, value in out.items():
+            space = self._observation_spaces.get(agent)
+            if space is None or space.shape != value.shape:
+                continue
+            outside = (value < space.low - 1e-6) | (value > space.high + 1e-6)
+            if outside.any():
+                names = self.observation_names(agent)
+                hit = [names[i] for i in np.flatnonzero(outside)]
+                clipped_now[agent] = hit
+                row = record.setdefault(agent, {})
+                for name in hit:
+                    row[name] = row.get(name, 0) + 1
+                out[agent] = np.clip(value, space.low, space.high).astype(np.float32)
+        self._clipped_last = clipped_now
+        return out
+
+    def out_of_range_record(self) -> Dict[str, Dict[str, int]]:
+        """Steps each agent's observation was clipped to its space since reset, by observation name (D-V6-100)."""
+        return {agent: dict(row) for agent, row in (getattr(self, "_out_of_range", None) or {}).items()}
 
     def _clip_action(self, agent: str, action) -> np.ndarray:
         space = self._action_spaces[agent]
@@ -576,6 +607,7 @@ class CityLearnDecPOMDPEnv(ParallelEnv):
                 "team_reward": team_reward,
                 "scenario": self.scenario,
                 "applied_action": self.applied_actions(agent),
+                "observation_clipped": list((getattr(self, "_clipped_last", None) or {}).get(agent, [])),
             }
             for agent in self.possible_agents
         }
@@ -624,6 +656,12 @@ def make_citylearn_dec_pomdp(
         manager = ScenarioManager()
         manager.select_scenario(scenario)
         manager.apply_scenario_modifications(env)
+        # SPEC-016 D-V6-100 (audit 2026-12-05): a Building caches its normalization limits when its observation space
+        # is set, at construction, before the scenario rewrites the purchase price (E1 and E3 reshape it, E2 flattens
+        # it); the stale limits put the normalized price outside [0, 1] in 72-77 % of the hours. Setting the space
+        # again re-estimates them on the modified series (inside frozen_observation_limits the frozen bounds hold).
+        for building in getattr(env, "buildings", []):
+            building.observation_space = building.estimate_observation_space(include_all=False, normalize=False)
 
     if normalize_observations:
         from citylearn.wrappers import NormalizedObservationWrapper
