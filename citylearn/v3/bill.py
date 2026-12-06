@@ -1,6 +1,7 @@
 # Decisions implemented here (governance/decision_traceability.yaml):
 #   D-V6-50: cost axis in thirds with the bill demand charge
 #   D-V6-69: the exported energy is paid the export price (generation component), never the purchase price
+#   D-V6-98: the public grid is observed; its export price of the step is a local observation (bill_export_usd_kwh)
 """Bill state of each building for the v3 reward and observations (SPEC-016 D-V6-8, FR-016.7 and FR-016.10).
 
 The dataset ships one ``bill_tariff_Building_<b>.csv`` per building (columns ``energy_usd_kwh``,
@@ -36,7 +37,10 @@ from typing import Dict, List, Optional
 import numpy as np
 
 COLUMNS = ('energy_usd_kwh', 'demand_usd_kw_month', 'peak_block')
-FIELDS = ('bill_month_block_peak_kw', 'bill_in_peak_block', 'bill_demand_usd_kw_month')
+# SPEC-016 D-V6-98 (owner 2026-12-05, 'la red publica es observacion'): the agent observes every signal of the public
+# grid its cost depends on; besides the purchase price (electricity_pricing) and the demand charge, the export price
+# of the step (the generation component paid for an exported kWh, D-V6-69), read from the building's export series.
+FIELDS = ('bill_month_block_peak_kw', 'bill_in_peak_block', 'bill_demand_usd_kw_month', 'bill_export_usd_kwh')
 
 
 def _base(env):
@@ -71,6 +75,17 @@ class BillTracker:
         self.peak = [0.0]*len(tables)
         self.month: List[Optional[int]] = [None]*len(tables)
         self.last_time_step: Optional[int] = None
+        # D-V6-98: bound of the export price observation, the largest price the building can be paid for an exported
+        # kWh (its export series; without one CityLearn settles the export at the purchase price, so that rate counts).
+        self.export_bound = [max(float(np.nanmax(np.asarray(b.electricity_export_pricing, dtype=float)))
+                                 if len(b.electricity_export_pricing) else 0.0,
+                                 float(np.nanmax(t['energy_usd_kwh'])), 1e-9)
+                             for b, t in zip(self.base.buildings, tables)]
+
+    def _export_price(self, index: int, t: int) -> float:
+        """Export price of episode step t (the building's series is cut to the episode, like CityLearn's)."""
+        series = self.base.buildings[index].electricity_export_pricing
+        return float(series[min(int(t), len(series) - 1)]) if len(series) else 0.0
 
     def _row(self, index: int, t: int) -> int:
         """Row of the tariff file for episode step t. CityLearn's time step is relative to the episode start and its
@@ -129,7 +144,8 @@ class BillTracker:
                       and self.last_time_step is not None and t == self.last_time_step + 1)
         return {'bill_month_block_peak_kw': float(self.peak[index]) if same_month else 0.0,
                 'bill_in_peak_block': float(table['peak_block'][row]),
-                'bill_demand_usd_kw_month': float(table['demand_usd_kw_month'][row])}
+                'bill_demand_usd_kw_month': float(table['demand_usd_kw_month'][row]),
+                'bill_export_usd_kwh': self._export_price(index, t)}
 
     def reward_fields(self, t: int) -> List[Dict[str, float]]:
         """Fields the reward of step t reads; syncs month and episode first (the only mutation besides update)."""
@@ -139,7 +155,8 @@ class BillTracker:
             row = self._row(i, t)
             out.append({'bill_month_block_peak_kw': float(self.peak[i]),
                         'bill_in_peak_block': float(table['peak_block'][row]),
-                        'bill_demand_usd_kw_month': float(table['demand_usd_kw_month'][row])})
+                        'bill_demand_usd_kw_month': float(table['demand_usd_kw_month'][row]),
+                        'bill_export_usd_kwh': self._export_price(i, t)})
         return out
 
     def update(self, t: int, net_kw: List[float]):
@@ -150,8 +167,9 @@ class BillTracker:
 
     def bounds(self, index: int, normalized: bool):
         if normalized:
-            return [1.0, 1.0, 1.0]
-        return [self.peak_bound[index], 1.0, float(np.max(self.tables[index]['demand_usd_kw_month']))]
+            return [1.0]*len(FIELDS)
+        return [self.peak_bound[index], 1.0, float(np.max(self.tables[index]['demand_usd_kw_month'])),
+                self.export_bound[index]]
 
     def observe(self, index: int, t: int, normalized: bool) -> List[float]:
         row = self.fields(index, t)

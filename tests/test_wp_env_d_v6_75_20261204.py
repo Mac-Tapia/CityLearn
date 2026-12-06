@@ -161,8 +161,9 @@ def test_c_the_debt_is_observed_by_every_agent_and_returns_to_zero_on_reset():
         reward = _core(env).reward_function
         for agent in env.possible_agents:
             names = env.observation_names(agent)
-            # local observation = CityLearn's (charger-aggregated) observation + the 3 bill fields + the debt
-            assert names[-4:] == list(FIELDS) + [env.DEBT_FIELD]
+            # local observation = CityLearn's (charger-aggregated) observation + the 4 bill fields (D-V6-98: the export
+            # price of the public grid) + the debt
+            assert names[-5:] == list(FIELDS) + [env.DEBT_FIELD]
             assert env.observation_space(agent).shape[0] == len(names) == observations[agent].shape[0]
             assert observations[agent][-1] == 0.0
             assert env.observation_space(agent).low[-1] == 0.0 and env.observation_space(agent).high[-1] >= 1.0

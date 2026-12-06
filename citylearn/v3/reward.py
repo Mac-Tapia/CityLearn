@@ -559,6 +559,19 @@ class CityLearnV3MADRLRewardFunction(Electric_Vehicles_Reward_Function):
         mean = self._day_sum / self._day_steps if self._day_steps else 0.0
         return float(self._day_max), float(mean), int(self._day_steps)
 
+    def observed_grid_state(self, next_hour: float = None) -> Tuple[float, float, float]:
+        """SPEC-016 D-V6-99: what the flexibility terms of the next step read from the public grid connection point,
+        before that step: (coincident district net power of the last step in kW, signed, 0 before the first step;
+        max|P| of the day so far; mean|P| of the day so far). When the next step opens a new day (the rule of
+        _new_day) the daily accumulators it will use are 0, so the observation carries 0 too."""
+        last = 0.0 if self._last_district_power is None else float(self._last_district_power)
+        day_max, day_mean, _ = self.day_state()
+        if next_hour is not None and np.isfinite(next_hour):
+            new_day = self._last_hour is None or float(next_hour) < self._last_hour
+        else:
+            new_day = self._day_step_count % self._steps_per_day() == 0
+        return (last, 0.0, 0.0) if new_day else (last, day_max, day_mean)
+
     def _baseline_ref(self, key: str, index: int = None) -> float:
         refs = getattr(self, "_baseline_refs", None)
         if not refs:

@@ -99,11 +99,18 @@ class CityLearnDecPOMDPEnv(ParallelEnv):
                 agent: self._charger_aggregator.space(i, space)
                 for i, (agent, space) in enumerate(self._observation_spaces.items())
             }
+        # SPEC-016 D-V6-99 (owner 2026-12-05, 'la red publica es observacion'): the public grid connection point of
+        # the district is observed by every agent (GRID_FIELDS, before the bill fields), the quantities the shared
+        # flexibility terms and the peak, ramp and load factor KPIs are computed on.
+        self._bill_normalized = _normalized_observations(env)
+        self._grid = hasattr(getattr(getattr(env, "unwrapped", env), "reward_function", None), "observed_grid_state")
+        if self._grid:
+            self._observation_spaces = {agent: self._with_grid_space(space)
+                                        for agent, space in self._observation_spaces.items()}
         # SPEC-016 D-V6-8 / FR-016.10: the bill state the reward prices (month peak in the 18:00-23:00 block,
         # block membership and demand rate) is part of every agent's observation.
         from citylearn.v3.bill import tracker_for
         self._bill = tracker_for(env)
-        self._bill_normalized = _normalized_observations(env)
         if self._bill is not None:
             self._observation_spaces = {
                 agent: self._with_bill_space(i, space)
@@ -271,9 +278,9 @@ class CityLearnDecPOMDPEnv(ParallelEnv):
 
     # SPEC-016 D-V6-64 (audit 2026-12-04): the daily flexibility terms of the v3 reward depend on accumulators of
     # the day (max|P|, mean|P|, step of the day) that no agent observes. They are appended, normalized, to the
-    # centralized critic state only (HAPPO and MATD3 critics read state()); the actors never receive them. MAAC's
-    # critic is built on the agents' observations and actions (Iqbal and Sha), not on state(), so it does not use
-    # them: declared.
+    # centralized critic state (HAPPO and MATD3 critics read state()). MAAC's critic is built on the agents'
+    # observations and actions (Iqbal and Sha), not on state(); since D-V6-99 the day max|P| and mean|P| (and the
+    # district power of the last step) are local observations (GRID_FIELDS), so MAAC's critic and every actor see them.
     CRITIC_EXTRA_NAMES = ("critic_day_max_abs_power", "critic_day_mean_abs_power", "critic_day_step_fraction")
 
     def _critic_extra(self) -> np.ndarray:
@@ -281,12 +288,56 @@ class CityLearnDecPOMDPEnv(ParallelEnv):
         if not hasattr(reward_function, "day_state"):
             return np.zeros(3, dtype=np.float32)
         day_max, day_mean, step = reward_function.day_state()
-        refs = getattr(reward_function, "_baseline_refs", None) or {}
-        scale = float((refs.get("flex_terms") or {}).get("daily_peak") or 0.0)
-        if scale <= 0.0:
-            scale = max(day_max, 1.0)
+        scale = self._flex_scale(reward_function, day_max)
         steps = float(reward_function._steps_per_day())
         return np.asarray([day_max / scale, day_mean / scale, min(step / steps, 1.0)], dtype=np.float32)
+
+    @staticmethod
+    def _flex_scale(reward_function, fallback: float) -> float:
+        """Unit of the district power observations: the mean daily peak |P| of the uncontrolled run of the split
+        (the reward's daily_peak reference, SPEC-015 D-M3-25); without it, max(fallback, 1 kW)."""
+        refs = getattr(reward_function, "_baseline_refs", None) or {}
+        scale = float((refs.get("flex_terms") or {}).get("daily_peak") or 0.0)
+        return scale if scale > 0.0 else max(float(fallback), 1.0)
+
+    # SPEC-016 D-V6-99 (owner 2026-12-05, 'la red publica es observacion'): the public grid connection point of the
+    # district, as the flexibility terms of the next step read it (CityLearnV3MADRLRewardFunction.observed_grid_state):
+    # the coincident district net power of the last step (signed, the ramp reference), the max|P| and the mean|P| of
+    # the day so far (0 when the next step opens a day). In units of the uncontrolled mean daily peak, bounded to
+    # [-10, 10] and [0, 10] (the critic extras' bound; over 1 when normalized). One meter at the connection point
+    # measures them in the field (SPEC-019 D-19.6, one MADRL team per connection point). They make the shared
+    # flexibility terms Markovian for every actor and for MAAC's critic, which reads the agents' observations.
+    GRID_FIELDS = ("grid_district_net_power", "grid_day_max_abs_power", "grid_day_mean_abs_power")
+    GRID_BOUND = 10.0
+
+    def _grid_bounds(self) -> Tuple[np.ndarray, np.ndarray]:
+        bound = 1.0 if self._bill_normalized else self.GRID_BOUND
+        return (np.asarray([-bound, 0.0, 0.0], dtype=np.float32), np.asarray([bound, bound, bound], dtype=np.float32))
+
+    def _with_grid_space(self, space: spaces.Box) -> spaces.Box:
+        low, high = self._grid_bounds()
+        return spaces.Box(
+            low=np.concatenate([np.asarray(space.low, dtype=np.float32), low]),
+            high=np.concatenate([np.asarray(space.high, dtype=np.float32), high]),
+            dtype=np.float32,
+        )
+
+    def _grid_observation(self) -> np.ndarray:
+        core = unwrap_citylearn_core_env(self.env)
+        reward_function = getattr(core, "reward_function", None)
+        next_hour = None
+        buildings = getattr(core, "buildings", None) or []
+        if buildings:
+            hours = np.asarray(buildings[0].energy_simulation.hour, dtype=float)
+            if hours.size:
+                next_hour = float(hours[min(int(core.time_step), hours.size - 1)])
+        last, day_max, day_mean = reward_function.observed_grid_state(next_hour)
+        scale = self._flex_scale(reward_function, day_max)
+        values = np.asarray([last, day_max, day_mean], dtype=np.float64) / scale
+        if self._bill_normalized:
+            values = values / self.GRID_BOUND
+        low, high = self._grid_bounds()
+        return np.clip(values, low, high).astype(np.float32)
 
     def get_kpis(self) -> Dict[str, float]:
         """Return CityLearn v2 KPI summary for reporting."""
@@ -356,6 +407,8 @@ class CityLearnDecPOMDPEnv(ParallelEnv):
             names = self._charger_aggregator.names(index)
         else:
             names = list(self.env.observation_names[index])
+        if getattr(self, "_grid", False):
+            names = names + list(self.GRID_FIELDS)
         if getattr(self, "_bill", None) is not None:
             from citylearn.v3.bill import FIELDS
             names = names + list(FIELDS) + [self.DEBT_FIELD]
@@ -403,6 +456,9 @@ class CityLearnDecPOMDPEnv(ParallelEnv):
         aggregator = getattr(self, '_charger_aggregator', None)
         if aggregator is not None:
             out = {agent: aggregator.transform(self._agent_index[agent], value) for agent, value in out.items()}
+        if getattr(self, "_grid", False):
+            grid = self._grid_observation()
+            out = {agent: np.concatenate([value, grid]).astype(np.float32) for agent, value in out.items()}
         bill = getattr(self, "_bill", None)
         if bill is not None:
             t = int(bill.base.time_step)
