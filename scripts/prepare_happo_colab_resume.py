@@ -14,13 +14,8 @@ from pathlib import Path
 from typing import Dict, List, Mapping, Optional, Sequence
 
 SCENARIOS = ("E1", "E2", "E3")
-DEFAULT_SCHEMA = (
-    Path(__file__).resolve().parents[1]
-    / "data"
-    / "datasets"
-    / "citylearn_iquitos_2023_2025"
-    / "schema.json"
-)
+# No default schema (SPEC-016 D-V6-117): this preflight reads checkpoints only; the resume run itself
+# (regenerate_happo_kpis.py) receives the site schema explicitly with --schema-path.
 
 
 def _scripts_dir() -> Path:
@@ -172,8 +167,6 @@ def main(argv: Optional[List[str]] = None) -> int:
         print(f"\n[prepare] FAILED ({failures} scenario(s) not ready)", file=sys.stderr)
         return 1
 
-    if not DEFAULT_SCHEMA.is_file():
-        print(f"[prepare] WARN: schema not found at {DEFAULT_SCHEMA}", file=sys.stderr)
     print("\n[prepare] OK — safe to run regenerate_happo_kpis.py --execute")
     return 0
 

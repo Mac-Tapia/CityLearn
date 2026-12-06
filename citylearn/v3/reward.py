@@ -276,7 +276,7 @@ _CITYLEARN_V3_BASE_PROFILE = {
     "import_reference_kwh": 20.0,
     # SPEC-015 D-M3-23: each building's import and peak references grow by max(1, q / import_reference_kwh), q this
     # quantile of its own uncontrolled load (base + cooling + heating, citylearn.dec_pomdp) in the loaded split. With one 20 kWh reference for every building the
-    # carbon and cost terms of B1, B6, B10, B11 and B12 sat at term_bound in 88-100 % of the train_2023 hours.
+    # carbon and cost terms of five buildings sat at term_bound in 88-100 % of the train_2023 hours (measured before D-V6-62).
     "building_reference_quantile": 0.95,
     "term_bound": 4.0,
     # SPEC-016 D-V6-75 (owner 2026-12-04): the demand charge of a step (rate x increase of the month block peak) is
@@ -284,7 +284,7 @@ _CITYLEARN_V3_BASE_PROFILE = {
     # cost_term reference of the uncontrolled run, and the last step of the episode emits the rest, so the
     # episode total equals the gross charge exactly. c is a reward-scaling design parameter (Henderson et al. 2018,
     # Engstrom et al. 2020): no step but the last exceeds c in normalized units. trial15 E1 measured the gross term
-    # at 500 x its mean (Building_13 / B17, t = 7314), which made term_bound 1000, i.e. no bound in practice.
+    # at 500 x its mean (Building_13, t = 7314), which made term_bound 1000, i.e. no bound in practice.
     "peak_billing_spread_c": 10.0,
     "bess_cycle_weight": 0.10,
     # Audit 2026-12-04: the cycling term is |delta SOC| x capacity / (nominal power x step), the energy moved as a

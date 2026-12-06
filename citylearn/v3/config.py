@@ -4,9 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Dict, Tuple
-
-from citylearn.dec_pomdp import DEFAULT_17_BUILDING_EV_SCHEMA
+from typing import Any, Dict, Optional, Tuple
 
 # Inherited library default (audit 2026-12-04), NOT the campaign seeds: factura_v21 reads them from the parent's
 # configs/experiments/iquitos.yaml (development 901-903, confirmatory 1001-1012).
@@ -18,19 +16,17 @@ SEEDS: Tuple[int, ...] = tuple(range(N_SEEDS))  # 0..11
 class CityLearnV3ExperimentConfig:
     """Configuration for a CityLearn v3 MADRL experiment.
 
-    The defaults are the library's inherited ones: the earlier 17-building +
-    EV Iquitos dataset bundled under ``CityLearn/data/datasets/`` (kept because
-    older code and tests depend on it; it is not the current thesis dataset)
-    and the 3 MADRL of the thesis. The current
-    campaign (factura_v21, parent ``configs/experiments/iquitos.yaml``) passes
-    ``schema_path`` explicitly (``data/campaigns/iquitos_v6_trial14``, 14
-    buildings, SPEC-016 D-V6-62) and trains HAPPO, MATD3 and MAAC. The v3 layer is generic for
-    any CityLearn v2 schema. Algorithm internals must come from the official
+    There is no default schema (SPEC-016 D-V6-117): an environment is built only
+    from the ``schema_path`` of its site, so no retired building (the earlier
+    inherited package dataset was removed on 2026-12-06) can be simulated. The
+    thesis campaign (parent ``configs/experiments/iquitos.yaml``) passes the schema
+    of each split of its dataset and trains HAPPO, MATD3 and MAAC. The v3 layer is
+    generic for any CityLearn v2 schema. Algorithm internals must come from the official
     repositories recorded in ``citylearn.official_madrl``.
     """
 
-    # Inherited library default (earlier 17-building dataset); the thesis passes schema_path explicitly.
-    schema_path: Path = DEFAULT_17_BUILDING_EV_SCHEMA
+    # SPEC-016 D-V6-117: no default; make_citylearn_v3_env refuses to build an environment without a schema.
+    schema_path: Optional[Path] = None
     # The 3 MADRL of the thesis (owner, 2026-12-03); other backends register through citylearn.v3.backend_contract.
     algorithms: Tuple[str, ...] = ("HAPPO", "MATD3", "MAAC")
     scenarios: Tuple[str, ...] = ("E1", "E2", "E3")

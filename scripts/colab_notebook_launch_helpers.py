@@ -199,6 +199,7 @@ def _launcher_flags(launcher_path: Path) -> set:
 def colab_a100_training_config(
     repo: Path,
     *,
+    schema_path: Path,
     output_root: Path,
     gdrive_root: Optional[Path] = None,
     target_episodes: int = 50,
@@ -228,7 +229,8 @@ def colab_a100_training_config(
     cap_auto = min(12, ram_budget, vram_budget)
     max_concurrent = cap_auto if (vcpus > 12 and cap_auto > 6) else 0
 
-    schema = repo / "CityLearn/data/datasets/citylearn_iquitos_2023_2025/schema.json"
+    # No default schema (SPEC-016 D-V6-117): the caller passes the site schema of the campaign.
+    schema = Path(schema_path)
     launcher = repo / "CityLearn/scripts/colab_a100_official_launcher.py"
     monitor = repo / "CityLearn/scripts/colab_a100_live_monitor.py"
     guard = repo / "CityLearn/scripts/colab_protocol_guard.py"

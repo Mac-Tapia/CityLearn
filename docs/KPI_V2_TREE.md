@@ -162,7 +162,7 @@ Community market (conditional):
 
 ---
 
-## B1 (Single Building)
+## One building
 
 Building KPIs are all `building_*` and have the same family structure as district, except district-only community indicators:
 - no `building_energy_grid_community_market_local_traded_*`
@@ -180,7 +180,7 @@ Main pattern examples:
 
 ## Bn (All Buildings)
 
-`Bn` uses the same KPI names as B1; building identity is in the `name` column (`Building_1`, ..., `Building_n`).
+`Bn` uses the same KPI names as one building; building identity is in the `name` column (`Building_0`, ..., `Building_<N-1>`).
 
 ---
 

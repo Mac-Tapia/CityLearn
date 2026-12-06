@@ -144,7 +144,7 @@ class LauncherSingletonLock:
             self._owned = False
 
 
-DEFAULT_SCHEMA = "CityLearn/data/datasets/citylearn_iquitos_2023_2025/schema.json"
+# No default schema (SPEC-016 D-V6-117): --schema-path names the site schema of the campaign.
 DEFAULT_OUTPUT_ROOT = "outputs/colab_madrl_a100_official"
 REFERENCE_SOURCES = [
     {
@@ -2149,7 +2149,8 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     parser.add_argument("--episode-time-steps", default=8760, type=int)
     parser.add_argument("--episodes", default=50, type=int)
     parser.add_argument("--output-root", default=DEFAULT_OUTPUT_ROOT)
-    parser.add_argument("--schema-path", default=DEFAULT_SCHEMA)
+    parser.add_argument("--schema-path", required=True,
+                        help="CityLearn schema of the site; there is no default dataset (SPEC-016 D-V6-117).")
     parser.add_argument("--torch-threads", default=2, type=int)
     parser.add_argument("--parallel-scenarios", default=3, type=int,
                         help="Number of scenarios to run concurrently per algorithm. "
@@ -2220,7 +2221,7 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     parser.add_argument("--matd3-batch-size", default=256, type=int,
                         help="MATD3 batch aligned to the v4 winning run (stable 3/3 exit_code=0).")
     parser.add_argument("--matd3-buffer-size", default=4096, type=int,
-                        help="v4 stable replay: 17 separate policies x double centralized critic.")
+                        help="v4 stable replay: one policy per building x double centralized critic.")
     parser.add_argument("--matd3-hidden-size", default=256, type=int,
                         help="MATD3 actor+critic hidden 256 (v4 winning run).")
     parser.add_argument("--matd3-train-interval", default=100, type=int,

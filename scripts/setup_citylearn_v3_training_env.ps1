@@ -1,4 +1,7 @@
 param(
+    # Site schema checked after the install; there is no default dataset (SPEC-016 D-V6-117).
+    [Parameter(Mandatory = $true)]
+    [string]$SchemaPath,
     [string]$VenvName = ".venv39-citylearn-v3"
 )
 
@@ -40,4 +43,4 @@ uv venv --python 3.9 $VenvPath
     "nbsphinx==0.9.8"
 
 & $PythonPath -m pip check
-& $PythonPath -B (Join-Path $CityLearnRoot "scripts\check_citylearn_v3_training_ready.py") --strict
+& $PythonPath -B (Join-Path $CityLearnRoot "scripts\check_citylearn_v3_training_ready.py") --strict --schema-path $SchemaPath

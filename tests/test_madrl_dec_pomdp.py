@@ -3,7 +3,8 @@ import pandas as pd
 import pytest
 from gymnasium import spaces
 
-from citylearn.dec_pomdp import CityLearnDecPOMDPEnv, make_citylearn_17_building_ev_dec_pomdp
+from citylearn.dec_pomdp import CityLearnDecPOMDPEnv, make_citylearn_ev_dec_pomdp
+from _site_schema import SITE_SCHEMA, needs_site_schema, site_buildings
 from citylearn.madrl_kpis import extract_citylearn_v2_kpis, extract_citylearn_v2_metrics
 from citylearn.official_madrl import OFFICIAL_MADRL_SOURCES, official_backend_status
 
@@ -244,8 +245,11 @@ def test_official_madrl_sources_are_registered_without_local_invention():
     assert status["MARLLIB"]["backend_package"] == "marllib"
 
 
-def test_real_17_building_ev_dataset_dec_pomdp_smoke():
-    env = make_citylearn_17_building_ev_dec_pomdp(
+@needs_site_schema
+def test_real_site_ev_dataset_dec_pomdp_smoke():
+    buildings = site_buildings()
+    env = make_citylearn_ev_dec_pomdp(
+        SITE_SCHEMA,
         episode_time_steps=4,
         random_seed=3,
         reward_aggregation="team_mean",
@@ -253,8 +257,8 @@ def test_real_17_building_ev_dataset_dec_pomdp_smoke():
 
     try:
         observations, _ = env.reset()
-        assert len(env.possible_agents) == 17
-        assert len(observations) == 17
+        assert len(env.possible_agents) == len(buildings)
+        assert len(observations) == len(buildings)
         assert env.state().shape == env.state_space.shape
 
         action_names = sum(getattr(env.env, "action_names", []), [])
@@ -266,10 +270,10 @@ def test_real_17_building_ev_dataset_dec_pomdp_smoke():
         }
         next_observations, rewards, terminations, truncations, infos = env.step(actions)
 
-        assert len(next_observations) == 17
-        assert len(rewards) == 17
+        assert len(next_observations) == len(buildings)
+        assert len(rewards) == len(buildings)
         assert len(set(round(value, 8) for value in rewards.values())) == 1
-        assert "individual_reward" in infos["Building_1"]
+        assert "individual_reward" in infos[buildings[0]]
         assert not any(terminations.values())
         assert not any(truncations.values())
     finally:

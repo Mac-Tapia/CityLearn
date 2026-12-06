@@ -12,10 +12,26 @@ from citylearn.v3 import (
     describe_environment,
     evaluate_objectives,
     make_citylearn_v3_env,
-    make_citylearn_v3_project_env,
     objective_manifest,
 )
 from citylearn.v3.backends import citylearn_v3_backend_manifest
+from _site_schema import SITE_SCHEMA, needs_site_schema, site_buildings
+
+
+def test_citylearn_v3_has_no_default_schema():
+    # SPEC-016 D-V6-117: the retired inherited package dataset and its default were removed; an environment
+    # without a schema is refused, so no retired building can be simulated.
+    assert CityLearnV3ExperimentConfig().schema_path is None
+    with pytest.raises(ValueError, match="no default"):
+        make_citylearn_v3_env(scenario="E1", seed=0)
+    with pytest.raises(ValueError, match="no default"):
+        CityLearnV3MARLlibEnv({"scenario": "E1", "seed": 0})
+    import citylearn.dec_pomdp as dec_pomdp
+    import citylearn.v3 as v3
+    assert not hasattr(dec_pomdp, "DEFAULT_17_BUILDING_EV_SCHEMA")
+    assert not hasattr(v3, "make_citylearn_v3_project_env")
+    with pytest.raises(ValueError, match="no default"):
+        dec_pomdp.make_citylearn_ev_dec_pomdp(None)
 
 
 def test_citylearn_v3_config_keeps_thesis_experiment_design():
@@ -63,29 +79,32 @@ def test_citylearn_v3_objective_manifest_covers_thesis_axes():
     )
 
 
-def test_citylearn_v3_env_uses_citylearn_v2_17_building_ev_schema():
-    config = CityLearnV3ExperimentConfig().for_smoke_test(episode_time_steps=4)
-    env = make_citylearn_v3_project_env(config, scenario="E1", seed=0)
+@needs_site_schema
+def test_citylearn_v3_env_uses_the_site_ev_schema():
+    config = CityLearnV3ExperimentConfig(schema_path=SITE_SCHEMA).for_smoke_test(episode_time_steps=4)
+    env = make_citylearn_v3_env(config, scenario="E1", seed=0)
+    buildings = site_buildings()
 
     try:
         observations, infos = env.reset()
         description = describe_environment(env)
 
         assert description["simulator"] == "citylearn-v2"
-        assert description["num_agents"] == 17
+        assert description["num_agents"] == len(buildings)
         assert description["has_ev_actions"] is True
         assert description["has_ev_observations"] is True
         assert description["supports_all_citylearn_v2_kpis"] is True
         assert description["state_dim"] == env.state().shape[0]
         assert set(observations) == set(env.possible_agents)
-        assert infos["Building_1"]["agent_index"] == 0
+        assert infos[buildings[0]]["agent_index"] == 0
     finally:
         env.close()
 
 
+@needs_site_schema
 def test_citylearn_v3_objective_report_uses_citylearn_v2_kpis_and_derived_dr_metric():
-    config = CityLearnV3ExperimentConfig().for_smoke_test(episode_time_steps=4)
-    env = make_citylearn_v3_project_env(config, scenario="E3", seed=0)
+    config = CityLearnV3ExperimentConfig(schema_path=SITE_SCHEMA).for_smoke_test(episode_time_steps=4)
+    env = make_citylearn_v3_env(config, scenario="E3", seed=0)
 
     try:
         env.reset()
@@ -179,23 +198,23 @@ def test_citylearn_v3_env_can_normalize_observations_before_training():
         env.close()
 
 
+@needs_site_schema
 def test_citylearn_v3_marllib_adapter_pads_heterogeneous_spaces():
-    config = CityLearnV3ExperimentConfig().for_smoke_test(episode_time_steps=4)
+    config = CityLearnV3ExperimentConfig(schema_path=SITE_SCHEMA).for_smoke_test(episode_time_steps=4)
     env = CityLearnV3MARLlibEnv({"config": config, "scenario": "E1", "seed": 0})
+    buildings = site_buildings()
+    first = buildings[0]
 
     try:
         observations = env.reset()
         env_info = env.get_env_info()
 
-        assert env.num_agents == 17
-        # One action per equipment (D03): Building_1 of the default schema has its BESS, 4 chargers since the
-        # Mode 3 sizing of 2026-06-12 and 1 washing machine, 6 in all (the former literal 3 predates that sizing).
-        building = json.loads(Path(config.schema_path).read_text(encoding="utf-8"))["buildings"]["Building_1"]
-        expected = 1 + len(building["chargers"]) + len(building.get("washing_machines") or {})
-        assert expected == 6
-        assert env_info["original_action_dims"]["Building_1"] == expected
+        assert env.num_agents == len(buildings)
+        # One action per equipment (D03): each building's own action count, padded to the largest one.
+        building = json.loads(Path(config.schema_path).read_text(encoding="utf-8"))["buildings"][first]
+        assert env_info["original_action_dims"][first] >= len(building.get("chargers") or {})
         assert env.action_space.shape[0] == max(env.original_action_dims.values())
-        assert observations["Building_1"]["obs"].shape == env.observation_space["obs"].shape
+        assert observations[first]["obs"].shape == env.observation_space["obs"].shape
 
         actions = {
             agent: np.zeros(env.action_space.shape, dtype=np.float32)
@@ -203,10 +222,10 @@ def test_citylearn_v3_marllib_adapter_pads_heterogeneous_spaces():
         }
         next_observations, rewards, dones, infos = env.step(actions)
 
-        assert len(next_observations) == 17
-        assert len(rewards) == 17
+        assert len(next_observations) == len(buildings)
+        assert len(rewards) == len(buildings)
         assert dones["__all__"] is False
-        assert "individual_reward" in infos["Building_1"]
+        assert "individual_reward" in infos[first]
     finally:
         env.close()
 

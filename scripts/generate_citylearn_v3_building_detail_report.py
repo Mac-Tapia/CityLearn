@@ -112,18 +112,14 @@ def _metadata(results: Mapping[str, object], run_dir: Path) -> Dict[str, object]
 def _resolve_schema_path(results: Mapping[str, object], explicit: Optional[Path]) -> Path:
     """Audit L-5 (WP-ALG, 2026-12-04): the replay runs on the schema of the run, never silently on the default one.
 
-    Order: an explicit --schema-path; else results.json ``schema_path`` (None there means the launcher itself ran on
-    the adapter's default schema, DEFAULT_17_BUILDING_EV_SCHEMA); a results.json without the key (written before it was
-    recorded) fails and asks for --schema-path. A named schema that does not exist fails.
+    Order: an explicit --schema-path; else results.json ``schema_path``. A results.json without it, or with None (a run
+    of the removed default schema, SPEC-016 D-V6-117), fails and asks for --schema-path. A named schema that does not
+    exist fails.
     """
     if explicit is not None:
         schema = Path(explicit)
-    elif "schema_path" in results:
-        if results["schema_path"] in (None, ""):
-            from citylearn.dec_pomdp import DEFAULT_17_BUILDING_EV_SCHEMA
-            schema = Path(DEFAULT_17_BUILDING_EV_SCHEMA)
-        else:
-            schema = Path(str(results["schema_path"]))
+    elif results.get("schema_path") not in (None, ""):
+        schema = Path(str(results["schema_path"]))
     else:
         raise ValueError(
             "results.json does not record the run's schema_path; pass --schema-path with the schema the run was "

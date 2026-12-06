@@ -22,7 +22,7 @@ ROOT = Path(__file__).resolve().parents[2]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from citylearn.citylearn import CityLearnEnv  # noqa: E402
+from citylearn.dec_pomdp import make_citylearn_v3_simulator  # noqa: E402  (SPEC-016 D-V6-115)
 
 SCHEMA = ROOT / "data/datasets/citylearn_challenge_2022_phase_all_plus_evs/schema.json"
 DEFAULT_BASELINE_FILE = ROOT / "scripts/ci/perf_baseline.json"
@@ -49,7 +49,7 @@ def run_case(render_mode: str, episode_steps: int, seconds_per_time_step: int, s
         )
 
     t0 = time.perf_counter()
-    env = CityLearnEnv(str(SCHEMA), **kwargs)
+    env = make_citylearn_v3_simulator(str(SCHEMA), **kwargs)
     t1 = time.perf_counter()
 
     observations, _ = env.reset()

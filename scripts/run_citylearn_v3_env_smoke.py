@@ -39,28 +39,22 @@ def _jsonable(value: Any) -> Any:
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--schema-path", default=None, help="Optional CityLearn v2 schema path.")
+    parser.add_argument("--schema-path", required=True,
+                        help="CityLearn v2 schema of the site; there is no default dataset (SPEC-016 D-V6-117).")
     parser.add_argument("--scenario", default="E1", help="Scenario label for the smoke run.")
     parser.add_argument("--seed", default=0, type=int, help="Environment seed.")
     parser.add_argument("--episode-time-steps", default=4, type=int, help="Tiny episode length for smoke testing.")
     parser.add_argument("--steps", default=3, type=int, help="Number of zero-action steps to execute.")
     args = parser.parse_args()
 
-    from citylearn.v3 import describe_environment, make_citylearn_v3_env, make_citylearn_v3_project_env
+    from citylearn.v3 import describe_environment, make_citylearn_v3_env
 
-    if args.schema_path is None:
-        env = make_citylearn_v3_project_env(
-            scenario=args.scenario,
-            seed=args.seed,
-            episode_time_steps=args.episode_time_steps,
-        )
-    else:
-        env = make_citylearn_v3_env(
-            schema_path=args.schema_path,
-            scenario=args.scenario,
-            seed=args.seed,
-            episode_time_steps=args.episode_time_steps,
-        )
+    env = make_citylearn_v3_env(
+        schema_path=args.schema_path,
+        scenario=args.scenario,
+        seed=args.seed,
+        episode_time_steps=args.episode_time_steps,
+    )
 
     try:
         observations, infos = env.reset(seed=args.seed)

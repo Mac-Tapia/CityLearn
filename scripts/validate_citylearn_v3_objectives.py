@@ -67,24 +67,19 @@ def _zero_action_rollout(env, episode_time_steps: int) -> int:
 
 
 def _rollout_citylearn_v2_agent(agent_cls, schema_path, scenario: str, seed: int, episode_time_steps: int):
-    from citylearn.citylearn import CityLearnEnv
-    from citylearn.dec_pomdp import DEFAULT_17_BUILDING_EV_SCHEMA, resolve_citylearn_schema_path
-    from citylearn.scenario_manager import ScenarioManager
+    from citylearn.dec_pomdp import make_citylearn_v3_simulator, resolve_citylearn_schema_path
     from citylearn.v3.objectives import evaluate_objectives
 
-    schema = resolve_citylearn_schema_path(schema_path or DEFAULT_17_BUILDING_EV_SCHEMA)
-    env = CityLearnEnv(
+    schema = resolve_citylearn_schema_path(schema_path)
+    # SPEC-016 D-V6-115: the single CityLearn v3 constructor (datasheet battery curves, scenario and its limits)
+    env = make_citylearn_v3_simulator(
         str(schema),
+        scenario=scenario or None,
         central_agent=True,
         episode_time_steps=episode_time_steps,
         random_seed=seed,
         offline=True,
     )
-
-    if scenario:
-        manager = ScenarioManager()
-        manager.select_scenario(scenario)
-        manager.apply_scenario_modifications(env)
 
     try:
         agent = agent_cls(env)
@@ -117,25 +112,17 @@ def main() -> int:
         describe_environment,
         evaluate_objectives,
         make_citylearn_v3_env,
-        make_citylearn_v3_project_env,
         objective_manifest,
     )
     from citylearn.v3.backends import citylearn_v3_backend_manifest
 
     output_dir = resolve_output_dir(args.output_dir, "objective_validation", args.scenario, args.seed)
-    env = (
-        make_citylearn_v3_env(
-            schema_path=args.schema_path,
-            scenario=args.scenario,
-            seed=args.seed,
-            episode_time_steps=args.episode_time_steps,
-        )
-        if args.schema_path
-        else make_citylearn_v3_project_env(
-            scenario=args.scenario,
-            seed=args.seed,
-            episode_time_steps=args.episode_time_steps,
-        )
+    # --schema-path is required by add_common_citylearn_args (SPEC-016 D-V6-117): no default dataset.
+    env = make_citylearn_v3_env(
+        schema_path=args.schema_path,
+        scenario=args.scenario,
+        seed=args.seed,
+        episode_time_steps=args.episode_time_steps,
     )
 
     try:

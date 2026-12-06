@@ -2,6 +2,9 @@
 #   D-V6-12: one agent per building
 #   D-M3-25: the reward axis references from the uncontrolled run of the loaded split
 #   D-V6-75: the pending demand charge of the reward as a local observation (bill_demand_charge_debt)
+#   D-V6-110: on a held-out split the debt bound is the one fitted on train (bill_debt_bound)
+#   D-V6-111: every socket observed after the class aggregates (citylearn.v3.charger_aggregate)
+#   D-V6-112: the remaining fraction of the episode as the last local observation (episode_remaining_fraction)
 """PettingZoo Dec-POMDP wrapper for CityLearn MADRL experiments.
 
 The thesis experiments use CityLearn as a decentralized partially observable
@@ -30,14 +33,8 @@ from citylearn.madrl_kpis import (
 )
 
 
-# Library default inherited from the retired 17-building dataset; the thesis campaign never uses it (D-V6-62).
-DEFAULT_17_BUILDING_EV_SCHEMA = (
-    Path(__file__).resolve().parents[1]
-    / "data"
-    / "datasets"
-    / "citylearn_iquitos_2023_2025"
-    / "schema.json"
-)
+# SPEC-016 D-V6-117: there is no default schema. The retired inherited package dataset and its default were removed
+# (2026-12-06); every environment names the schema of its site, so no retired building can enter a simulation.
 CITYLEARN_PACKAGE_ROOT = Path(__file__).resolve().parents[1]
 
 
@@ -179,10 +176,30 @@ class CityLearnDecPOMDPEnv(ParallelEnv):
                         n_steps)))
                 else:
                     self._debt_high.append(1.0)
+            # SPEC-016 D-V6-110 (audit 2026-12-05, I2): on a held-out split the debt bound is the one fitted on train
+            # (fresh_observations.fit_v3_references, 'bill_debt_bound'), like the bill bounds of D-V6-101; recomputing
+            # it from the loaded split is pre-processing fitted on test data (Kapoor & Narayanan 2023, leakage L1.2).
+            from citylearn.v3.reward import _FROZEN_BASELINE_REFERENCES
+            frozen = (_FROZEN_BASELINE_REFERENCES.get("refs") or {}).get("bill_debt_bound")
+            if frozen is not None:
+                if len(frozen) != len(self.possible_agents):
+                    raise ValueError(f"frozen bill_debt_bound covers {len(frozen)} buildings, "
+                                     f"the split has {len(self.possible_agents)}")
+                self._debt_high = [float(v) for v in frozen]
             self._observation_spaces = {
                 agent: self._with_debt_space(i, space)
                 for i, (agent, space) in enumerate(self._observation_spaces.items())
             }
+        # SPEC-016 D-V6-112 (audit 2026-12-05, M1): the v3 reward settles the pending demand charge at the episode's
+        # last step (episode_final_step, D-V6-75), so every agent observes the remaining fraction of the episode, last
+        # in its vector: 'a notion of the remaining time should be included as part of the agent's input to avoid
+        # violation of the Markov property' (Pardo, Tavakoli, Levdik and Kormushev 2018, ICML, PMLR 80:4045-4054).
+        # Only for an env that exposes its episode clock (time_step, time_steps).
+        self._time_limit = isinstance(getattr(core, "time_steps", None), (int, np.integer)) \
+            and isinstance(getattr(core, "time_step", None), (int, np.integer))
+        if self._time_limit:
+            self._observation_spaces = {agent: self._with_time_space(space)
+                                        for agent, space in self._observation_spaces.items()}
         self.state_space = self._build_state_space()
         self._last_observations: Dict[str, np.ndarray] = {}
 
@@ -333,7 +350,7 @@ class CityLearnDecPOMDPEnv(ParallelEnv):
     _GRID_SIGNED = (0, 3, 4)
 
     def _grid_bounds(self) -> Tuple[np.ndarray, np.ndarray]:
-        # SPEC-016 D-V6-101, audit 2026-12-05 (B1): normalized observations live in [0, 1] (the training adapter clips them there), so
+        # SPEC-016 D-V6-101, audit 2026-12-05 finding 1: normalized observations live in [0, 1] (the training adapter clips them there), so
         # the signed district power is encoded as (x / GRID_BOUND + 1) / 2: 0.5 is no exchange, below 0.5 export.
         n = len(self.GRID_FIELDS)
         if self._bill_normalized:
@@ -439,7 +456,25 @@ class CityLearnDecPOMDPEnv(ParallelEnv):
         if getattr(self, "_bill", None) is not None:
             from citylearn.v3.bill import FIELDS
             names = names + list(FIELDS) + [self.DEBT_FIELD]
+        if getattr(self, "_time_limit", False):
+            names = names + [self.TIME_FIELD]
         return names
+
+    # SPEC-016 D-V6-112: remaining fraction of the episode, (T - 1 - t) / max(T - 1, 1) in [0, 1]: 1 at reset, 0 at
+    # the observation of the last step (the one whose reward emits the rest of the debt) and at the terminal one.
+    TIME_FIELD = "episode_remaining_fraction"
+
+    def _with_time_space(self, space: spaces.Box) -> spaces.Box:
+        return spaces.Box(
+            low=np.concatenate([np.asarray(space.low, dtype=np.float32), np.zeros(1, dtype=np.float32)]),
+            high=np.concatenate([np.asarray(space.high, dtype=np.float32), np.ones(1, dtype=np.float32)]),
+            dtype=np.float32,
+        )
+
+    def _time_observation(self) -> float:
+        core = unwrap_citylearn_core_env(self.env)
+        steps, t = int(core.time_steps), int(core.time_step)
+        return min(max((steps - 1 - t) / max(steps - 1, 1), 0.0), 1.0)    # same raw and normalized
 
     # SPEC-016 D-V6-75: name of the pending demand charge observation (debt / (c x p_ref_i)).
     DEBT_FIELD = "bill_demand_charge_debt"
@@ -458,8 +493,11 @@ class CityLearnDecPOMDPEnv(ParallelEnv):
         value = float(state[index]) if index < len(state) else 0.0
         highs = getattr(self, "_debt_high", None) or []
         high = highs[index] if index < len(highs) else 1.0
-        value = min(max(value, 0.0), high)       # declared bound; peak_debt_bound documents when it holds
-        return value / high if self._bill_normalized else value
+        if self._bill_normalized:
+            # SPEC-016 D-V6-110: with the train-fitted bound a held-out debt may exceed it; normalized, the excess is
+            # left to _clip_and_record (D-V6-100), which clips it to the space and records it
+            return max(value, 0.0) / high
+        return min(max(value, 0.0), high)        # declared bound; peak_debt_bound documents when it holds
 
     def _with_bill_space(self, index: int, space: spaces.Box) -> spaces.Box:
         high = self._bill.bounds(index, self._bill_normalized)
@@ -497,6 +535,9 @@ class CityLearnDecPOMDPEnv(ParallelEnv):
                 ]).astype(np.float32)
                 for agent, value in out.items()
             }
+        if getattr(self, "_time_limit", False):
+            remaining = np.asarray([self._time_observation()], dtype=np.float32)
+            out = {agent: np.concatenate([value, remaining]).astype(np.float32) for agent, value in out.items()}
         if self._bill_normalized:
             out = self._clip_and_record(out)
         return out
@@ -650,31 +691,35 @@ def _normalized_observations(env) -> bool:
     return False
 
 
-def make_citylearn_dec_pomdp(
-    schema_path: Path | str,
+def make_citylearn_v3_simulator(
+    schema: Path | str | Mapping[str, Any],
     *,
-    episode_time_steps: Optional[int] = None,
-    random_seed: Optional[int] = None,
     scenario: Optional[str] = None,
-    reward_aggregation: str = "team_mean",
-    normalize_observations: bool = False,
+    central_agent: bool = False,
     offline: bool = True,
     **citylearn_kwargs,
-) -> CityLearnDecPOMDPEnv:
-    """Create a Dec-POMDP wrapper for any CityLearn v2 schema/dataset."""
+) -> CityLearnEnv:
+    """The single constructor of the CityLearn v3 simulator (SPEC-016 D-V6-115, owner 2026-12-06).
 
-    schema = resolve_citylearn_schema_path(schema_path)
-    init_kwargs = dict(citylearn_kwargs)
-    if episode_time_steps is not None:
-        init_kwargs["episode_time_steps"] = episode_time_steps
-    if random_seed is not None:
-        init_kwargs["random_seed"] = random_seed
-    env = CityLearnEnv(
-        str(schema),
-        central_agent=False,
-        offline=offline,
-        **init_kwargs,
-    )
+    Every CityLearn environment of a v3 project is built here: training, evaluation, baselines, dataset checks,
+    frozen observation limits, design draws and the tutorials. It creates the CityLearn v2 simulator of ``schema``
+    (a path, a CityLearn dataset name or a schema dict) and applies, before the first step, every v3 adjustment:
+
+    - D-V6-114: a battery without declared curves behaves as its datasheet (citylearn/v3/battery.py);
+    - D-V6-100: with a scenario, the observation limits are re-estimated on the series the scenario rewrote.
+
+    A bare ``CityLearnEnv`` is CityLearn v2 and skips them; the project's harness forbids it outside this fork
+    (tests/fresh_training/test_v3_single_simulator_factory.py).
+    """
+
+    if not isinstance(schema, Mapping):
+        schema = str(resolve_citylearn_schema_path(schema))
+    env = CityLearnEnv(schema, central_agent=central_agent, offline=offline, **citylearn_kwargs)
+    # SPEC-016 D-V6-114 (owner 2026-12-06): a battery without declared curves behaves as its datasheet, not as the
+    # random generic curves CityLearn v2 draws from the seed (citylearn/v3/battery.py).
+    from citylearn.v3.battery import apply_datasheet_curves
+
+    apply_datasheet_curves(env)
 
     if scenario is not None:
         from citylearn.scenario_manager import ScenarioManager
@@ -689,6 +734,30 @@ def make_citylearn_dec_pomdp(
         for building in getattr(env, "buildings", []):
             building.observation_space = building.estimate_observation_space(include_all=False, normalize=False)
 
+    return env
+
+
+def make_citylearn_dec_pomdp(
+    schema_path: Path | str | Mapping[str, Any],
+    *,
+    episode_time_steps: Optional[int] = None,
+    random_seed: Optional[int] = None,
+    scenario: Optional[str] = None,
+    reward_aggregation: str = "team_mean",
+    normalize_observations: bool = False,
+    offline: bool = True,
+    **citylearn_kwargs,
+) -> CityLearnDecPOMDPEnv:
+    """Create the CityLearn v3 Dec-POMDP of any CityLearn schema/dataset (simulator: make_citylearn_v3_simulator)."""
+
+    init_kwargs = dict(citylearn_kwargs)
+    if episode_time_steps is not None:
+        init_kwargs["episode_time_steps"] = episode_time_steps
+    if random_seed is not None:
+        init_kwargs["random_seed"] = random_seed
+    env = make_citylearn_v3_simulator(schema_path, scenario=scenario, central_agent=False, offline=offline,
+                                      **init_kwargs)
+
     if normalize_observations:
         from citylearn.wrappers import NormalizedObservationWrapper
 
@@ -701,8 +770,8 @@ def make_citylearn_dec_pomdp(
     )
 
 
-def make_citylearn_17_building_ev_dec_pomdp(
-    schema_path: Optional[Path | str] = None,
+def make_citylearn_ev_dec_pomdp(
+    schema_path: Path | str,
     *,
     episode_time_steps: Optional[int] = None,
     random_seed: Optional[int] = None,
@@ -714,11 +783,11 @@ def make_citylearn_17_building_ev_dec_pomdp(
 ) -> CityLearnDecPOMDPEnv:
     """Create the Dec-POMDP environment of ``schema_path``.
 
-    Without ``schema_path`` it falls back to the library default inherited from the retired 17-building dataset
-    (kept for the earlier tests); the thesis campaign passes the schema of its configured site explicitly
-    (14 buildings in iquitos_v6_trial14, SPEC-016 D-V6-62)."""
+    ``schema_path`` is required (SPEC-016 D-V6-117: no default schema, so no retired building can be simulated)."""
 
-    schema = Path(schema_path) if schema_path is not None else DEFAULT_17_BUILDING_EV_SCHEMA
+    if schema_path is None or not str(schema_path).strip():
+        raise ValueError('make_citylearn_ev_dec_pomdp needs schema_path: there is no default schema (D-V6-117)')
+    schema = Path(schema_path)
     return make_citylearn_dec_pomdp(
         schema,
         episode_time_steps=episode_time_steps,

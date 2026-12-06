@@ -14,6 +14,8 @@ import time
 from concurrent.futures import Future
 from pathlib import Path
 
+import pytest
+
 SCRIPTS_DIR = Path(__file__).resolve().parents[1] / "scripts"
 if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
@@ -174,6 +176,13 @@ def test_launcher_declares_only_the_three_thesis_madrl():
     assert launcher.TWO_PHASE_P1_HM == ("happo",)
     assert launcher.TWO_PHASE_P2_HM == ("matd3", "maac")
     assert set(launcher.EST_MIN_PER_EPISODE_BY_ALGO) == {"happo", "matd3", "maac"}
-    args = launcher.parse_args([])
+    args = launcher.parse_args(["--schema-path", "data/campaigns/site/schema.json"])
     assert args.execution_mode == launcher.EXECUTION_MODE
     assert not any("masac" in name for name in vars(args))
+
+
+def test_launcher_has_no_default_schema():
+    """SPEC-016 D-V6-117: the launcher refuses to run without the site schema."""
+    with pytest.raises(SystemExit):
+        launcher.parse_args([])
+    assert not hasattr(launcher, "DEFAULT_SCHEMA")

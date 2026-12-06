@@ -337,17 +337,6 @@ def _expand(patterns: Sequence[str], root: Path) -> List[Path]:
     return sorted(found, key=lambda p: p.relative_to(root).as_posix())
 
 
-def default_schema_path() -> Path:
-    """Audit M-2: the schema CityLearnV3BackendAdapter loads when --schema-path is not given (make_citylearn_v3_project_env
-    -> citylearn.dec_pomdp.DEFAULT_17_BUILDING_EV_SCHEMA); read from the library so both never diverge."""
-    try:
-        from citylearn.dec_pomdp import DEFAULT_17_BUILDING_EV_SCHEMA
-    except ImportError:                    # as ensure_project_paths of the training glue does for the adapter
-        sys.path.insert(0, str(REPO_ROOT/'CityLearn'))
-        from citylearn.dec_pomdp import DEFAULT_17_BUILDING_EV_SCHEMA
-    return Path(DEFAULT_17_BUILDING_EV_SCHEMA).resolve()
-
-
 SCENARIO_CATALOG_ENV = 'UC3M_SCENARIO_CATALOG'
 
 
@@ -397,8 +386,8 @@ def input_fingerprint(normalizer=None) -> str:
 # D-M3-35: code and dataset fingerprint stored in the checkpoint counters.
 def code_fingerprint(algorithm: str, schema_path, *, root: Optional[Path] = None, normalizer=None) -> Dict[str, str]:
     """sha256 of every code group the algorithm's trajectory depends on, of the run inputs (scenario catalog and
-    normalizer, ``input_fingerprint``) and of its dataset (the schema folder; the adapter's default schema when
-    ``schema_path`` is None, audit M-2)."""
+    normalizer, ``input_fingerprint``) and of its dataset (the schema folder; ``schema_path`` is required, SPEC-016
+    D-V6-117: there is no default schema)."""
     root = Path(root or REPO_ROOT)
     algorithm = str(algorithm).upper()
     if algorithm not in CODE_GROUPS:
@@ -406,7 +395,9 @@ def code_fingerprint(algorithm: str, schema_path, *, root: Optional[Path] = None
     groups = {**CODE_GROUPS['common'], **CODE_GROUPS[algorithm]}
     out = {name: _digest_files(_expand(patterns, root), root) for name, patterns in sorted(groups.items())}
     out['inputs'] = input_fingerprint(normalizer)
-    schema = (default_schema_path() if schema_path in (None, '') else Path(schema_path)).resolve()
+    if schema_path in (None, ''):
+        raise EpisodeResumeError('code_fingerprint needs schema_path: there is no default schema (SPEC-016 D-V6-117)')
+    schema = Path(schema_path).resolve()
     if not schema.is_file():
         raise EpisodeResumeError(f'schema {schema} does not exist: the dataset cannot be fingerprinted')
     data = sorted((p for p in schema.parent.rglob('*') if p.is_file()), key=lambda p: p.relative_to(schema.parent).as_posix())

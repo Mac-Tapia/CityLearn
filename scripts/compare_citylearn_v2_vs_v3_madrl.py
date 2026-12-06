@@ -376,8 +376,9 @@ def main() -> int:
 
     if df.empty:
         raise SystemExit(
-            "No objective_kpis.csv files found. Run benchmark_citylearn_v2_agents.py "
-            "and ensure MADRL v3 runs have completed artifacts."
+            "No objective_kpis.csv files found. The CityLearn v2 benchmark script was retired on 2026-12-06 "
+            "(D-V6-117); pass --v2-root with existing CityLearn v2 KPI outputs and ensure MADRL v3 runs have "
+            "completed artifacts."
         )
 
     scored = _normalized_scores(df)

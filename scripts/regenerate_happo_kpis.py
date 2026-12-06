@@ -3,12 +3,14 @@
 Typical Colab workflow after git sync (celda 2.3):
 
     python CityLearn/scripts/regenerate_happo_kpis.py \\
-        --output-root "$OUTPUT_ROOT" --scenario E1 --execute
+        --schema-path "$SCHEMA_PATH" --output-root "$OUTPUT_ROOT" --scenario E1 --execute
 
 Or preview the resume command only:
 
     python CityLearn/scripts/regenerate_happo_kpis.py \\
-        --job-dir "$OUTPUT_ROOT/HAPPO/E1" --dry-run
+        --schema-path "$SCHEMA_PATH" --job-dir "$OUTPUT_ROOT/HAPPO/E1" --dry-run
+
+The schema has no default (SPEC-016 D-V6-117): the site schema is always passed explicitly.
 """
 
 from __future__ import annotations
@@ -21,13 +23,6 @@ from pathlib import Path
 from typing import Dict, List, Mapping, Optional
 
 SCENARIOS = ("E1", "E2", "E3")
-DEFAULT_SCHEMA = (
-    Path(__file__).resolve().parents[1]
-    / "data"
-    / "datasets"
-    / "citylearn_iquitos_2023_2025"
-    / "schema.json"
-)
 
 
 def _read_results(job_dir: Path) -> Dict[str, object]:
@@ -58,7 +53,7 @@ def _build_train_command(
     *,
     episodes: int = 50,
     rollout_threads: Optional[int] = None,
-    schema_path: Optional[Path] = None,
+    schema_path: Path,
 ) -> List[str]:
     scripts = repo / "CityLearn" / "scripts"
     if str(scripts) not in sys.path:
@@ -96,7 +91,7 @@ def _build_train_command(
     cuda_mem_frac = gpu_runtime.get("cuda_memory_fraction_applied") or gpu_runtime.get(
         "cuda_memory_fraction_requested"
     )
-    schema = schema_path or DEFAULT_SCHEMA
+    schema = Path(schema_path)
     num_env_steps = int(episodes) * int(episode_time_steps) * int(n_rollout)
     live_interval = int(hyper.get("live_progress_interval") or 250)
 
@@ -193,7 +188,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         default=None,
         help="Override n_rollout_threads (default: from job hyperparameters, else 2 for A100)",
     )
-    parser.add_argument("--schema-path", default=None, help="CityLearn schema (default: Iquitos 2023-2025)")
+    parser.add_argument("--schema-path", required=True, help="CityLearn schema of the site (no default, D-V6-117)")
     parser.add_argument("--execute", action="store_true", help="Run train_citylearn_v3_happo.py (default: dry-run)")
     parser.add_argument("--dry-run", action="store_true", help="Print commands without executing")
     parser.add_argument("--force", action="store_true", help="Run even if project_axis_metrics already present")
@@ -211,7 +206,7 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     repo = Path(args.repo).resolve()
     dry_run = args.dry_run or not args.execute
-    schema_path = Path(args.schema_path).resolve() if args.schema_path else DEFAULT_SCHEMA
+    schema_path = Path(args.schema_path).resolve()
     prepare_script = repo / "CityLearn" / "scripts" / "prepare_happo_colab_resume.py"
 
     if args.job_dir:

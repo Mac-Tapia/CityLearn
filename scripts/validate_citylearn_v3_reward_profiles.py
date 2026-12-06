@@ -25,7 +25,7 @@ if str(CITYLEARN_ROOT) not in sys.path:
 import yaml
 
 from citylearn.reward_function import CityLearnV3MADRLRewardFunction
-from citylearn.v3.environment import describe_environment, make_citylearn_v3_project_env
+from citylearn.v3.environment import describe_environment, make_citylearn_v3_env
 from citylearn.v3.reward import CITYLEARN_V3_MADRL_REWARD_PROFILES, CITYLEARN_V3_REWARD_PROFILE_VERSION
 
 TRAINING_CONFIG_YAML = CITYLEARN_ROOT / "configs" / "citylearn_v3_madrl_training.yaml"
@@ -83,6 +83,8 @@ def compare_profile(label: str, actual: Mapping[str, Any], expected: Mapping[str
 
 def parse_args():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--schema-path", required=True,
+                        help="CityLearn schema of the site; there is no default dataset (SPEC-016 D-V6-117).")
     parser.add_argument("--seed", default=0, type=int)
     parser.add_argument("--episode-time-steps", default=2, type=int)
     parser.add_argument(
@@ -216,7 +218,8 @@ def main() -> int:
 
     for algorithm in algorithms:
         for scenario in scenarios:
-            env = make_citylearn_v3_project_env(
+            env = make_citylearn_v3_env(
+                schema_path=args.schema_path,
                 scenario=scenario,
                 seed=args.seed,
                 episode_time_steps=args.episode_time_steps,

@@ -340,6 +340,47 @@ class ISO13790Building(DynamicsBuilding):
                 stored = np.nextafter(stored, np.float32(0.0))
             self.energy_simulation.cooling_demand[self.time_step] = stored
 
+    def _thermal_storage_energy(self, storage, device, demand: float, action: float, heating: bool) -> float:
+        """Energy [kWh] that ``action`` (fraction of the tank's own capacity per hour) moves into (+) or out of (-)
+        ``storage``, bounded by the device's free output when charging and by the demand when discharging."""
+        from citylearn.energy_model import HeatPump
+        energy = float(action)*float(storage.capacity)*self.algorithm_action_based_time_step_hours_ratio
+        if energy > 0.0:
+            temperature = self.weather.outdoor_dry_bulb_temperature[self.time_step]
+            max_electric_power = self.downward_electrical_flexibility
+            max_output = device.get_max_output_power(temperature, heating=heating, max_electric_power=max_electric_power) \
+                if isinstance(device, HeatPump) else device.get_max_output_power(max_electric_power=max_electric_power)
+            return min(float(max_output), energy)
+        return max(-float(demand), energy)
+
+    def _charge_thermal_storage(self, storage, device, energy: float, heating: bool):
+        from citylearn.energy_model import HeatPump
+        temperature = self.weather.outdoor_dry_bulb_temperature[self.time_step]
+        storage.charge(self._convert_energy_for_storage(storage, energy))
+        charged = max(storage.energy_balance[self.time_step], 0.0)
+        consumption = device.get_input_power(charged, temperature, heating=heating) \
+            if isinstance(device, HeatPump) else device.get_input_power(charged)
+        device.update_electricity_consumption(consumption)
+
+    # SPEC-016 D-V6-120: the CityLearn v2 core sizes each thermal storage action with the capacity of another tank
+    # (dhw_storage with heating_storage.capacity, heating_storage with cooling_storage.capacity) and the cooling one
+    # without the time-step ratio; with no heating tank the DHW tank of Building_3 and Building_8 never charged.
+    # v3 sizes every action with its own tank, as the docstrings of the core declare.
+    def update_cooling_storage(self, action: float):
+        energy = self._thermal_storage_energy(self.cooling_storage, self.cooling_device,
+                                              self.cooling_demand[self.time_step], action, heating=False)
+        self._charge_thermal_storage(self.cooling_storage, self.cooling_device, energy, heating=False)
+
+    def update_heating_storage(self, action: float):
+        energy = self._thermal_storage_energy(self.heating_storage, self.heating_device,
+                                              self.heating_demand[self.time_step], action, heating=True)
+        self._charge_thermal_storage(self.heating_storage, self.heating_device, energy, heating=True)
+
+    def update_dhw_storage(self, action: float):
+        energy = self._thermal_storage_energy(self.dhw_storage, self.dhw_device,
+                                              self.dhw_demand[self.time_step], action, heating=True)
+        self._charge_thermal_storage(self.dhw_storage, self.dhw_device, energy, heating=True)
+
     def _controls_heating(self) -> bool:
         """SPEC-017 FR-017.6: the building controls a heating device (a cold site of the sierra or the altiplano)."""
         return (('heating_device' in self.active_actions or 'cooling_or_heating_device' in self.active_actions)
@@ -409,7 +450,7 @@ class ISO13790Building(DynamicsBuilding):
             heated, _ = d.network.air(d.theta_m, theta_e, phi_int, phi_sol, probe)
             sensible = probe*(free - floor)/(heated - free)
         # The as-billed operation is the building's own thermostat: it is never cut (a full as-billed year of
-        # train_2023 cooled B3, B5, B9, B11, B12 and B17 beyond the set point edge in unoccupied operating hours).
+        # train_2023 cooled six buildings beyond the set point edge in unoccupied operating hours, measured before D-V6-62).
         as_billed = float(self.energy_simulation.cooling_demand_without_control[t])
         return max(as_billed, (latent + max(0.0, sensible))/1000.0)
 

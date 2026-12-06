@@ -21,7 +21,10 @@ if str(TOOLS) not in sys.path:
 
 from test_wp_env_audit_20261204 import _actions, _baseline, _one_building_env, _reward  # noqa: E402
 
-FX = {2023: 3.74382620959376, 2024: 3.7525, 2025: 3.56706380329909, 2026: 3.5}
+# SPEC-016 D-V6-107: the dataset converts with the BCRP monthly PEN per USD of each hour's month, {(year, month): rate}.
+# 2023-06, 2025-04 and 2025-05 are BCRP PN01210PM values; the dataset ends in 2025, so the two 2026 months only probe
+# the 2026 resolution boundary with distinct test rates (a lookup by the wrong month fails).
+FX = {(2023, 6): 3.65104761904762, (2025, 4): 3.6997, (2025, 5): 3.66014285714286, (2026, 4): 3.51, (2026, 5): 3.52}
 
 
 # --- D-V6-65: envelope bounds and their citation from a declared file -----------------------------------------
@@ -94,11 +97,11 @@ def test_the_export_price_is_the_osinergmin_busbar_price_in_force_converted_with
     index = pd.DatetimeIndex(['2023-06-01 12:00', '2025-04-30 23:00', '2025-05-01 00:00', '2026-04-30 23:00',
                               '2026-05-01 00:00'])
     price, audit = bf.export_price_usd_kwh(index, FX)
-    assert price[0] == pytest.approx(0.3335 / FX[2023])        # no resolution obtained for 2023: 2026 value, declared
-    assert price[1] == pytest.approx(0.3335 / FX[2025])
-    assert price[2] == pytest.approx(0.3071 / FX[2025])        # Res. 048-2025-OS/CD, May 2025 - April 2026
-    assert price[3] == pytest.approx(0.3071 / FX[2026])
-    assert price[4] == pytest.approx(0.3335 / FX[2026])        # Res. 070-2026-OS/CD, May 2026 - April 2027
+    assert price[0] == pytest.approx(0.3335 / FX[(2023, 6)])  # no resolution obtained for 2023: 2026 value, declared
+    assert price[1] == pytest.approx(0.3335 / FX[(2025, 4)])
+    assert price[2] == pytest.approx(0.3071 / FX[(2025, 5)])        # Res. 048-2025-OS/CD, May 2025 - April 2026
+    assert price[3] == pytest.approx(0.3071 / FX[(2026, 4)])
+    assert price[4] == pytest.approx(0.3335 / FX[(2026, 5)])        # Res. 070-2026-OS/CD, May 2026 - April 2027
     assert audit['column'] == 'electricity_export_pricing' and audit['fallback']['hours'] == 2
     frame = bf.pricing_frame(np.full(5, 0.2), price)
     assert list(frame['electricity_export_pricing']) == pytest.approx(list(price))
@@ -109,7 +112,7 @@ def test_one_exported_kwh_is_paid_the_export_price_and_imports_the_purchase_pric
     env = _one_building_env(steps=48)
     env.reset()
     b = env.buildings[0]
-    export = 0.3335 / FX[2023]
+    export = 0.3335 / FX[(2023, 6)]
     export_tariff.configure(b, series=np.full(len(b.pricing.__dict__['_electricity_pricing']), export),
                             source='test: PEMP Electro Oriente MT')
     purchase = float(b.pricing.electricity_pricing[0])

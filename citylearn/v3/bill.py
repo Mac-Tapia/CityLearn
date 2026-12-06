@@ -3,6 +3,7 @@
 #   D-V6-69: the exported energy is paid the export price (generation component), never the purchase price
 #   D-V6-98: the public grid is observed; its export price of the step is a local observation (bill_export_usd_kwh)
 #   D-V6-101: on a held-out split the observation bounds are the ones fitted on train
+#   D-V6-110: the bound of the month block peak observation is also the one fitted on train
 """Bill state of each building for the v3 reward and observations (SPEC-016 D-V6-8, FR-016.7 and FR-016.10).
 
 The dataset ships one ``bill_tariff_Building_<b>.csv`` per building (columns ``energy_usd_kwh``,
@@ -85,9 +86,12 @@ class BillTracker:
         self.demand_bound = [float(np.max(t['demand_usd_kw_month'])) for t in tables]
         # SPEC-016 D-V6-101 (audit 2026-12-05, I1): a held-out split reuses the bounds fitted on train
         # (citylearn.v3.reward.frozen_baseline_references), so its tariff never rescales the observation.
+        # SPEC-016 D-V6-110 (audit 2026-12-05, I2): the bound of the month block peak too, else re-estimated on the
+        # held-out split's net consumption (Kapoor & Narayanan 2023, leakage L1.2, pre-processing on train and test).
         from citylearn.v3.reward import _FROZEN_BASELINE_REFERENCES
         frozen = _FROZEN_BASELINE_REFERENCES.get("refs") or {}
-        for key, attribute in (('bill_export_bound', 'export_bound'), ('bill_demand_bound', 'demand_bound')):
+        for key, attribute in (('bill_export_bound', 'export_bound'), ('bill_demand_bound', 'demand_bound'),
+                               ('bill_peak_bound', 'peak_bound')):
             values = frozen.get(key)
             if values is not None:
                 if len(values) != len(tables):
@@ -187,7 +191,9 @@ class BillTracker:
         values = [row[f] for f in FIELDS]
         if normalized:
             high = self.bounds(index, False)
-            values = [min(max(v/max(h, 1e-9), 0.0), 1.0) for v, h in zip(values, high)]
+            # SPEC-016 D-V6-110: a held-out value over a train-fitted bound is not clamped here; the Dec-POMDP clips it
+            # to the space and records it (D-V6-100, CityLearnDecPOMDPEnv._clip_and_record)
+            values = [max(v/max(h, 1e-9), 0.0) for v, h in zip(values, high)]
         return values
 
 

@@ -1,7 +1,7 @@
 """SPEC-016 D-V6-75 (owner, 2026-12-04): the demand charge of the v3 reward is spread through a pending debt.
 
 Measured on iquitos_v6_trial15 E1, one year: the gross ``cost_peak_billing`` term reached 500 x its mean
-(Building_13 / B17, t = 7314), so ``largest_uncontrolled_term`` was 500 and ``term_bound`` 1000. With the debt each
+(Building_13 / Building_13, t = 7314), so ``largest_uncontrolled_term`` was 500 and ``term_bound`` 1000. With the debt each
 step emits min(debt, c x p_ref_i), the last step of the episode emits the rest, the debt over c x p_ref_i is a local
 observation, and the bill and KPIs keep settling the real month peak.
 
@@ -162,11 +162,11 @@ def test_c_the_debt_is_observed_by_every_agent_and_returns_to_zero_on_reset():
         for agent in env.possible_agents:
             names = env.observation_names(agent)
             # local observation = CityLearn's (charger-aggregated) observation + the 4 bill fields (D-V6-98: the export
-            # price of the public grid) + the debt
-            assert names[-5:] == list(FIELDS) + [env.DEBT_FIELD]
+            # price of the public grid) + the debt; D-V6-112 appends the remaining fraction of the episode last
+            assert names[-6:] == list(FIELDS) + [env.DEBT_FIELD, env.TIME_FIELD]
             assert env.observation_space(agent).shape[0] == len(names) == observations[agent].shape[0]
-            assert observations[agent][-1] == 0.0
-            assert env.observation_space(agent).low[-1] == 0.0 and env.observation_space(agent).high[-1] >= 1.0
+            assert observations[agent][-2] == 0.0
+            assert env.observation_space(agent).low[-2] == 0.0 and env.observation_space(agent).high[-2] >= 1.0
         # the CTDE state concatenates the local observations, so the critic of every backend sees the debt
         assert env.state().shape[0] == sum(observations[a].shape[0] for a in env.possible_agents) + 3
         seen = False
@@ -174,12 +174,12 @@ def test_c_the_debt_is_observed_by_every_agent_and_returns_to_zero_on_reset():
             observations, *_ = env.step({a: env.action_space(a).high for a in env.possible_agents})
             state = reward.peak_debt_state()
             for i, agent in enumerate(env.possible_agents):
-                assert observations[agent][-1] == pytest.approx(min(state[i], env._debt_high[i]), rel=1e-5)
+                assert observations[agent][-2] == pytest.approx(min(state[i], env._debt_high[i]), rel=1e-5)
             seen = seen or max(state) > 0.0
         assert seen
         observations, _ = env.reset()
         assert all(v == 0.0 for v in reward.peak_debt_state())
-        assert all(observations[a][-1] == 0.0 for a in env.possible_agents)
+        assert all(observations[a][-2] == 0.0 for a in env.possible_agents)
     finally:
         env.close()
 

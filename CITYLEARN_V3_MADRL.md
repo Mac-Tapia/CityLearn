@@ -30,6 +30,12 @@ changing CityLearn v2 internals.
 ## Architecture
 
 - `citylearn.citylearn.CityLearnEnv`: unchanged CityLearn v2 simulator.
+- `citylearn.dec_pomdp.make_citylearn_v3_simulator`: the single constructor of
+  the CityLearn v3 simulator (SPEC-016 D-V6-115). It builds `CityLearnEnv` from a
+  schema path, dataset name or dict and applies every v3 adjustment before the
+  first step (datasheet battery curves, D-V6-114; scenario with re-estimated
+  observation limits, D-V6-100). Training, evaluation, baselines, dataset checks
+  and tutorials use it; the project harness forbids a bare `CityLearnEnv`.
 - `citylearn.dec_pomdp.CityLearnDecPOMDPEnv`: generic PettingZoo ParallelEnv
   wrapper for any CityLearn v2 schema as a decentralized partially observable
   Markov game.
@@ -72,121 +78,84 @@ env = make_citylearn_v3_env(
 )
 ```
 
-The current thesis campaign passes its dataset explicitly. From the parent
-repository root:
+The current thesis campaign passes its dataset explicitly: the schema of a
+configured split, `<dataset_root>/splits/train_2023/schema.json`, where
+`dataset_root` is read from the parent's `configs/experiments/iquitos.yaml`
+(`data/campaigns/iquitos_v6_trial27` for `factura_v24`). The parent loads it
+inside its `recorded_tariff` context so the buildings keep their recorded
+tariffs, and every environment is built by the single v3 constructor
+(SPEC-016 D-V6-115). From the parent repository root:
 
 ```python
-from citylearn.v3 import make_citylearn_v3_env
+from citylearn.dec_pomdp import make_citylearn_v3_simulator
+from uc3m.adapters.citylearn.tariff import recorded_tariff
 
-env = make_citylearn_v3_env(
-    schema_path="data/campaigns/iquitos_v6_trial14/dataset/schema.json",
-    scenario="E1",
-    seed=0,
-)
+dataset_root = "data/campaigns/iquitos_v6_trial27"  # dataset_root in iquitos.yaml
+with recorded_tariff("configs/scenarios_recorded.yaml", "E1"):
+    env = make_citylearn_v3_simulator(
+        f"{dataset_root}/splits/train_2023/schema.json",
+        scenario="E1",
+    )
 ```
 
-The library's built-in default schema (the earlier 17-building Iquitos
-dataset under `CityLearn/data/datasets/`) is kept only so older code and tests
-keep resolving; it is retired as a thesis input. The default algorithms are the
-3 MADRL of the thesis (HAPPO, MATD3, MAAC).
+The library has no default Iquitos schema: the earlier package dataset under
+`CityLearn/data/datasets/` and its default-schema constant were deleted
+(SPEC-016 D-V6-117), so every caller passes the schema of its campaign. The
+default algorithms are the 3 MADRL of the thesis (HAPPO, MATD3, MAAC).
 
-## Thesis Environment (factura_v21, 2026-12-03)
+## Thesis Environment (factura_v24, 2026-12-06)
 
-The current thesis environment is built by the parent repository's campaign
-CLI (`python -m uc3m.application.training.cli`, configured by
-`configs/experiments/iquitos.yaml`) and uses:
+The current thesis campaign is `factura_v24`
+(`fresh_iquitos_20261206_factura_v24`, alias `iquitos_factura_v24`, SPEC-018
+D-18.21): five stages authorized, nothing trained yet, and
+`scientific_acceptance` false. `factura_v22` (trial15) and `factura_v23`
+(trial24) were retired without being launched, as was `factura_v21`
+(trial14). The environment is built by the parent repository's campaign CLI
+(`python -m uc3m.application.training.cli`, configured by
+`configs/experiments/iquitos.yaml`) through `make_citylearn_v3_simulator`
+(SPEC-016 D-V6-115) and uses:
 
-- Schema: `data/campaigns/iquitos_v6_trial14/dataset/schema.json` of the
-  parent repository
-- Agents: 14 real Iquitos buildings (B02-B05, B07-B10, B12-B17); B01, B06 and
-  B11 left the site (SPEC-016 D-V6-62). Up to trial13 there were 17 buildings.
+- Schema: the split schemas `<dataset_root>/splits/<split>/schema.json` of
+  `data/campaigns/iquitos_v6_trial27` (under construction, hash `263dde3d…`),
+  loaded inside the parent's `recorded_tariff` context
+- Agents: 14 real Iquitos buildings `Building_0..13` (one code in the sources and the dataset, D-V6-118; SPEC-016
+  D-V6-62). The number of agents is read from the
+  schema; no count is fixed.
+- Battery: datasheet curves in the v3 layer (`citylearn/v3/battery.py`,
+  SPEC-016 D-V6-114); each building's BESS is the MicroGrids LP optimum with
+  the catalog battery (PowerPlus LiFe2433P), with no design rule (D-V6-116,
+  which replaces D-V6-104).
 - MADRL: HAPPO, MATD3 and MAAC in a single phase (MASAC was retired,
   SPEC-015 D-M3-26, and is left as future work)
 - EV: charger loadpoints embedded in the building spaces; pickup (camioneta)
-  loadpoints are bidirectional (V2L/V2B) and motorcycle/mototaxi EVs remain
-  charge-only. The charger inventory is the one of the dataset build manifest.
+  loadpoints are bidirectional with V2G export in the 14 buildings (SPEC-016
+  D-V6-63) and motorcycle/mototaxi EVs remain charge-only. The charger
+  inventory is the one of the dataset build manifest.
 - Reward: `thesis_indicators_v9`, collaborative team mean (identical-interest
   game). Every term and every axis (flexibility, CO2, cost) is normalized by
   its mean magnitude in the uncontrolled run of the loaded split, including
   the peak-demand billing in the cost axis reference and a separate reference
   for the import-weighted carbon term (SPEC-015 D-M3-25), so without control
   each weighted axis contributes exactly its E1/E2/E3 weight
-- CTDE state: concatenated local observations
-- KPIs: full CityLearn v2 `evaluate_v2` table, plus thesis summary extraction
+- CTDE state: concatenated local observations plus 3 daily accumulators
+  `critic_day_*` (`critic_day_max_abs_power`, `critic_day_mean_abs_power`,
+  `critic_day_step_fraction`; `citylearn/dec_pomdp.py`), seen only by the
+  centralized critic
+- KPIs: full CityLearn v2 `evaluate_v2` table, plus the 26 thesis KPIs
 
-## Iquitos Dataset Distillation (historical, 2026-06-04)
+## Iquitos Dataset Provenance
 
-HISTORICAL (2026-12-03): this section and the next one describe the earlier
-17-building dataset distilled inside this fork. The current thesis dataset is
-`data/campaigns/iquitos_v6_trial14` of the parent repository (14 buildings,
-SPEC-016 D-V6-62), built by the parent's
+The current thesis dataset is `data/campaigns/iquitos_v6_trial27` of the parent
+repository (the 14 buildings of the site, SPEC-016 D-V6-62; under construction
+on 2026-12-06), built by the parent's
 `tools/dataset/build_fresh_campaign_dataset.py`; its provenance is in that
-folder's `dataset_build_manifest.json` and `provenance.json`.
-
-The earlier dataset was generated from real building inputs in
-`CityLearn/data/buildingcsv/` and integrated into the library's built-in
-project dataset under `CityLearn/data/datasets/`.
-
-### Real building parameters (updated 2026-06-04)
-
-`building.csv` provided the building inventory for the earlier 17 buildings:
-real official names, exact roof areas, CityLearn use types, large cooling systems
-(Chiller Water-Cooled, Multi-Chiller Plant, Clinical Chiller + HEPA,
-DataCenter Precision AC, Industrial Mobile Vessel AC, Scientific Ultra-Freezers -80C),
-estimated split AC unit counts, and predominant vehicle types.
-
-Key area corrections from building.csv vs previous estimates:
-
-| ID | Building | Area m2 | Cooling system |
-|---|---|---:|---|
-| B05 | Hotel Plaza S.A. | 1,141.89 | Commercial Kitchen Cold Rooms |
-| B09 | Gobierno Regional COER | 4,479.67 | DataCenter Precision AC (N+1) |
-| B10 | Gobierno Regional de Loreto | 14,295.73 | Duct Central Split System |
-| B11 | Hospital Regional de Loreto | 42,649.33 | Clinical Chiller + HEPA + Blood Bank |
-| B12 | Seguro Social EsSalud | 18,197.48 | Medical Archive AC System |
-| B14 | Autoridad Portuaria Nacional | 17,761.00 | Splits autonomos |
-| B15 | DREL Colegio Nacional | 9,889.92 | Splits autonomos |
-| B16 | SIMA Iquitos S.R.Ltda | 10,294.00 | Industrial Mobile Vessel AC |
-| B17 | Asociacion Civil Selva Amazonica | 1,611.23 | Scientific Ultra-Freezers -80C |
-
-`cooling_peak` is estimated as `split_units * 3.5 kW` plus large system capacity.
-COP is assigned per real cooling system type (Chiller=4.5, Multi-Chiller=5.0,
-Precision AC=2.0, Ultra-Freezers=0.8, splits=2.8).
-
-### Distillation from monthly measurements
-
-- `B_02.csv` through `B_17.csv` provide monthly measured meter inputs.
-  `Building_1.csv` is preserved because there is no matching `buildingcsv`
-  source for B_01. All building CSVs keep the 12-column, 26,304-row structure.
-- `tools/dataset/distill_building_loads.py` converts monthly measurements into hourly
-  CityLearn loads by calendar-aware transformations, not arbitrary synthesis.
-  `EnergiaActivaHoraPunta` and `EnergiaActivaFueraPunta` are the physical kWh
-  source; `totalEnergiaActiva` is used as fallback only when the peak/off-peak
-  split is missing.
-- The distilled `non_shiftable_load` is residual:
-  `NSL = E_medido_mes - cooling_demand/COP - dhw_demand/COP`.
-  Monthly balance delta is guaranteed < 0.1%. EV, BESS and PV are control/DER
-  assets and are not subtracted from historical building meter energy.
-- `TotalFacturado` and `Tarifa` calibrate `pricing.csv` via
-  `C_mes = p_punta * E_punta + p_fuera * E_fuera`. Output is the
-  CityLearn-compatible hourly `electricity_pricing` plus 1/2/3-hour forecasts.
-- Missing months are forecasted with `calendar_month_mean_overlap_scaled` and
-  documented in `tools/dataset_docs/distillation_report.csv`.
-- `tools/dataset/generate_iquitos_dataset.py` synchronizes names, areas, PV sizing
-  (pvlib SAPM, SunPower SPR-315E), BESS sizing (Hesse 2017 method), EV charger
-  profiles (50 files) and carbon intensity (0.671-0.790 kgCO2/kWh, RAGEI 2019).
-- `dhw_demand` is non-zero only for B05 (Hotel, 614 kWh/day), B11 (Hospital,
-  1200 kWh/day) and B12 (EsSalud, 780 kWh/day). All other buildings have
-  dhw_demand=0 because tropical Iquitos (28-38 degC) does not require domestic
-  hot water heating in commercial buildings without dedicated DHW devices.
-
-Full pipeline documentation: `docs/dataset_construction_pipeline.md`.
-
-The earlier validated 17-building environment exposed 17 agents, EV
-actions/observations, `state_dim=1856`, 31 bidirectional V2G EV actions and
-full CityLearn v2 KPI tables. The current 14-building environment has
-`env.num_agents == 14`; its state and action dimensions follow from the
-rebuilt dataset and are not fixed in this document.
+folder's `dataset_build_manifest.json` and `provenance.json`. The measured
+monthly bills of the 14 buildings are in `CityLearn/data/buildingcsv/`
+(one `B_<id>.csv` per site building, `Building_0.csv` ... `Building_13.csv`). The
+earlier package dataset distilled inside this fork was deleted (SPEC-016
+D-V6-117) and stays only in the Git history. The environment has
+`env.num_agents` equal to the buildings of the loaded schema; its state and
+action dimensions follow from that dataset and are not fixed in this document.
 
 ## Training Observation Normalization
 
@@ -199,8 +168,8 @@ audits remain traceable to source data.
 The common training adapter uses CityLearn's `NormalizedObservationWrapper` by
 default. Temporal observations such as `month`, `day_type` and `hour` are
 encoded cyclically, then active observations are min-max scaled to `[0, 1]`.
-EV observations/actions remain exposed (the earlier 17-building schema had a
-validated CTDE state dimension `state_dim=1856`).
+EV observations/actions remain exposed; the CTDE state dimension follows from
+the loaded schema.
 
 Use `--raw-observations` only to reproduce legacy raw-input runs. The default
 training behavior is normalized input. In the current campaign the backends
@@ -253,7 +222,9 @@ python -B CityLearn\scripts\validate_citylearn_v3_objectives.py `
 from citylearn.v3 import CityLearnV3ExperimentConfig, make_citylearn_v3_env
 
 config = CityLearnV3ExperimentConfig(
-    schema_path="data/campaigns/iquitos_v6_trial14/dataset/schema.json",
+    # From the parent repository root; dataset_root is read from
+    # configs/experiments/iquitos.yaml (iquitos_v6_trial27 for factura_v24).
+    schema_path="data/campaigns/iquitos_v6_trial27/splits/train_2023/schema.json",
     algorithms=("HAPPO", "MATD3", "MAAC"),
 ).for_smoke_test()
 env = make_citylearn_v3_env(config, scenario="E1", seed=0)
@@ -286,27 +257,26 @@ Activate and validate it:
 .\.venv39-citylearn-v3\Scripts\Activate.ps1
 python -B CityLearn\scripts\check_citylearn_v3_training_ready.py `
   --strict `
-  --schema-path CityLearn\data\datasets\citylearn_iquitos_2023_2025\schema.json `
+  --schema-path data\campaigns\iquitos_v6_trial27\splits\train_2023\schema.json `
   --scenario E1
 python -B CityLearn\scripts\run_citylearn_v3_env_smoke.py `
-  --schema-path CityLearn\data\datasets\citylearn_iquitos_2023_2025\schema.json `
+  --schema-path data\campaigns\iquitos_v6_trial27\splits\train_2023\schema.json `
   --scenario E1 `
   --episode-time-steps 4 `
   --steps 3
 ```
 
-HISTORICAL (2026-12-03): the schema paths above and the `--strict` charger
-counts of the readiness check (31 bidirectional and 154 charge-only EV
-actions) belong to the earlier 17-building dataset. The current dataset
-`data/campaigns/iquitos_v6_trial14` is accepted by the parent repository
-(`dataset_acceptance.json` in that folder and `tests/fresh_training/`); the
-smoke script still accepts its schema through `--schema-path`.
+Both scripts require `--schema-path`: there is no default dataset (SPEC-016
+D-V6-117). `data/campaigns/iquitos_v6_trial27` is the dataset of
+`configs/experiments/iquitos.yaml` (under construction on 2026-12-06).
 
 The readiness check verifies:
 
-- CityLearn v3 builds the earlier Iquitos 17-building + EV Dec-POMDP.
-- The dataset exposes exactly 31 camioneta V2G loadpoints and 154 charge-only
-  EV loadpoints (earlier dataset).
+- CityLearn v3 builds the Dec-POMDP of the loaded schema, one agent per
+  building, with its EVs.
+- Every pickup (camioneta) charger is bidirectional (V2G) and no other is; the
+  bidirectional and charge-only EV action counts equal the ones the schema
+  declares.
 - CTDE global state and local decentralized observations/actions are exposed.
 - Full CityLearn v2 KPI tables are available.
 - MARLlib imports and registers `citylearn_v3`.
@@ -332,15 +302,8 @@ authorization:
 
 `prepare` builds the DAG and manifests and does not train. The tutorial
 notebook `examples_madrl_v3/madrl_citylearn_v3_tutorial.ipynb` drives the same
-CLI. The PowerShell launcher examples at the end of this section are
-HISTORICAL (2026-12-03): they ran the retired 4 backends x 3 scenarios job
-chain on the earlier 17-building dataset and are kept only as history.
-
-The historical launchers activated the project environment before spawning training jobs:
-`VIRTUAL_ENV` is set to `.venv39-citylearn-v3`, that environment's `Scripts`
-directory is prepended to `PATH`, and `PYTHONPATH` is set to the project root
-plus `CityLearn/`. Each manifest records the resolved `python.exe`,
-`virtual_env` and `pythonpath` under `active_project_environment`.
+CLI. The earlier PowerShell launchers of this fork were removed and stay in
+the Git history.
 
 MAAC uses the official discrete-action backend, while CityLearn buildings expose multi-dimensional
 continuous control actions. In the current campaign every backend shares the
@@ -351,32 +314,6 @@ keep their continuous output, rounded to the nearest level. The earlier
 default mapped each discrete output to a compact one-axis action basis
 (`--discrete-action-mode axis`) to avoid enumerating the exponential cartesian
 product of all actuator bins.
-
-Historical launcher examples (earlier 17-building dataset; not the current path):
-
-```powershell
-powershell -ExecutionPolicy Bypass -File CityLearn\scripts\launch_citylearn_v3_official_training.ps1 `
-  -Scenario E1 `
-  -EpisodeTimeSteps 4 `
-  -Episodes 1 `
-  -SchemaPath CityLearn\data\datasets\citylearn_iquitos_2023_2025\schema.json `
-  -OutputRoot outputs\citylearn_v3_env_dryrun `
-  -DryRun
-```
-
-```powershell
-powershell -ExecutionPolicy Bypass -File CityLearn\scripts\launch_citylearn_v3_official_training.ps1 `
-  -Scenario ALL `
-  -Seed 0 `
-  -EpisodeTimeSteps 8760 `
-  -Episodes 5 `
-  -SchemaPath CityLearn\data\datasets\citylearn_iquitos_2023_2025\schema.json `
-  -OutputRoot outputs\citylearn_v3_madrl_iquitos_official_full_cuda_v1 `
-  -TorchThreads 12 `
-  -LiveProgressInterval 250 `
-  -LiveOutput `
-  -Cuda
-```
 
 ## MATD3 PyTorch Backend
 
@@ -401,8 +338,8 @@ compatible PyTorch reference backend, not as the original author repository.
 ## MARLlib Adapter
 
 `citylearn.v3.CityLearnV3MARLlibEnv` exposes a Ray/RLlib-style multi-agent
-environment. Because the Iquitos EV datasets (17 buildings up to trial13, 14 in
-`iquitos_v6_trial14`) have heterogeneous observation
+environment. Because the buildings of an Iquitos EV dataset (the 14 of the
+site in the current `iquitos_v6_trial27`) have heterogeneous observation
 and action dimensions, the adapter pads observations/actions to the maximum
 local dimension and slices actions back before stepping CityLearn.
 

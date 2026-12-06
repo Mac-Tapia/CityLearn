@@ -9,7 +9,6 @@ from typing import Any, Dict, Mapping, Optional
 import numpy as np
 from gymnasium import spaces
 
-from citylearn.dec_pomdp import DEFAULT_17_BUILDING_EV_SCHEMA
 from citylearn.v3.config import CityLearnV3ExperimentConfig
 from citylearn.v3.environment import make_citylearn_v3_env
 
@@ -53,13 +52,12 @@ class CityLearnV3MARLlibEnv(MultiAgentEnv):
     """RLlib MultiAgentEnv adapter for the CityLearn v3 Dec-POMDP.
 
     MARLlib examples expect a single observation and action space. The Iquitos
-    EV datasets (17 buildings up to trial13, 14 in iquitos_v6_trial14) are
-    heterogeneous, so this adapter pads observations and actions to the maximum
-    local dimension and slices actions back before stepping CityLearn.
+    EV datasets are heterogeneous, so this adapter pads observations and actions
+    to the maximum local dimension and slices actions back before stepping
+    CityLearn.
 
-    Without ``config`` or ``schema_path`` in ``env_config`` the adapter falls
-    back to the library's inherited default schema (the earlier 17-building
-    dataset); the thesis passes ``schema_path`` explicitly.
+    ``env_config`` must carry ``config`` or ``schema_path``: there is no default
+    schema (SPEC-016 D-V6-117).
     """
 
     def __init__(self, env_config: Optional[Mapping[str, object]] = None):
@@ -67,7 +65,10 @@ class CityLearnV3MARLlibEnv(MultiAgentEnv):
 
         config = env_config.pop("config", None)
         if config is None:
-            schema_path = Path(env_config.pop("schema_path", DEFAULT_17_BUILDING_EV_SCHEMA))
+            if not env_config.get("schema_path"):
+                raise ValueError("CityLearnV3MARLlibEnv needs config or schema_path: there is no default schema "
+                                 "(SPEC-016 D-V6-117)")
+            schema_path = Path(env_config.pop("schema_path"))
             config = CityLearnV3ExperimentConfig(
                 schema_path=schema_path,
                 episode_time_steps=int(env_config.pop("episode_time_steps", 8760)),

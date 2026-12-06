@@ -1,6 +1,7 @@
 """Validate the CityLearn v3 MADRL cooperative CTDE contract.
 
-Covers the 3 MADRL built into the v3 layer (HAPPO, MATD3, MAAC), the ones the thesis campaign trains."""
+Covers the 3 MADRL built into the v3 layer (HAPPO, MATD3, MAAC), the ones the thesis campaign trains. The site
+schema is required (SPEC-016 D-V6-117) and the expected agent count is the number of buildings it includes."""
 
 from __future__ import annotations
 
@@ -11,21 +12,30 @@ from typing import Any, Dict, List
 
 import numpy as np
 
-from citylearn.v3 import describe_environment, make_citylearn_v3_project_env
+from citylearn.v3 import describe_environment, make_citylearn_v3_env
 
 
 ALGORITHMS = ["HAPPO", "MATD3", "MAAC"]
 SCENARIOS = ["E1", "E2", "E3"]
 
 
-def validate_contract(seed: int, episode_time_steps: int) -> Dict[str, Any]:
+def _included_buildings(schema_path: Path) -> int:
+    """Buildings the schema includes: one agent per building."""
+
+    schema = json.loads(Path(schema_path).read_text(encoding="utf-8"))
+    return sum(1 for building in schema.get("buildings", {}).values() if building.get("include", True))
+
+
+def validate_contract(schema_path: Path, seed: int, episode_time_steps: int) -> Dict[str, Any]:
     """Validate cooperative rewards and CTDE state for all MADRL backends."""
 
     rows: List[Dict[str, Any]] = []
+    expected_agents = _included_buildings(schema_path)
 
     for algorithm in ALGORITHMS:
         for scenario in SCENARIOS:
-            env = make_citylearn_v3_project_env(
+            env = make_citylearn_v3_env(
+                schema_path=schema_path,
                 scenario=scenario,
                 seed=seed,
                 episode_time_steps=episode_time_steps,
@@ -40,10 +50,10 @@ def validate_contract(seed: int, episode_time_steps: int) -> Dict[str, Any]:
                     f"{description['reward_aggregation']!r}, expected 'team_mean'."
                 )
 
-            if description["num_agents"] != 17:
+            if description["num_agents"] != expected_agents:
                 raise AssertionError(
                     f"{algorithm} {scenario} has {description['num_agents']} agents, "
-                    "expected 17."
+                    f"expected {expected_agents} (buildings included by the schema)."
                 )
 
             if description["state_dim"] != observation_dim_sum:
@@ -103,6 +113,12 @@ def main() -> None:
 
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
+        "--schema-path",
+        type=Path,
+        required=True,
+        help="CityLearn schema of the site; there is no default dataset (SPEC-016 D-V6-117).",
+    )
+    parser.add_argument(
         "--output",
         type=Path,
         default=Path("outputs/validation/cooperative_ctde_validation.json"),
@@ -112,6 +128,7 @@ def main() -> None:
     args = parser.parse_args()
 
     payload = validate_contract(
+        schema_path=args.schema_path,
         seed=args.seed,
         episode_time_steps=args.episode_time_steps,
     )

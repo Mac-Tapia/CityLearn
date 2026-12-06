@@ -140,9 +140,9 @@ def test_the_direct_co2_kpi_counts_the_served_trip_energy_only():
 
 def test_the_district_direct_co2_is_the_sum_of_the_buildings():
     from citylearn.internal.kpi import CityLearnKPIService
-    service = _kpi_env([_kpi_building('B1', [1.0, 0.0]), _kpi_building('B2', [0.5, 0.25], charged=(0.0, -2.0))])
-    b1, _ = CityLearnKPIService._ev_co2_avoided_direct(service, 'B1')
-    b2, _ = CityLearnKPIService._ev_co2_avoided_direct(service, 'B2')
+    service = _kpi_env([_kpi_building('Building_0', [1.0, 0.0]), _kpi_building('Building_1', [0.5, 0.25], charged=(0.0, -2.0))])
+    b1, _ = CityLearnKPIService._ev_co2_avoided_direct(service, 'Building_0')
+    b2, _ = CityLearnKPIService._ev_co2_avoided_direct(service, 'Building_1')
     district, _ = CityLearnKPIService._ev_co2_avoided_direct(service, None)
     assert b1 > 0.0 and b2 > 0.0
     assert district == pytest.approx(b1 + b2)

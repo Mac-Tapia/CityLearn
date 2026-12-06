@@ -6,12 +6,12 @@ version_layer: "citylearn-v3-madrl"
 simulator: "citylearn-v2"
 
 dataset:
-  name: "citylearn_iquitos_2023_2025"
-  schema_path: "CityLearn/data/datasets/citylearn_iquitos_2023_2025/schema.json"
-  buildings: 17
-  total_hours: 26304
+  # SPEC-016 D-V6-117: no default dataset. The campaign gives the site schema explicitly (--schema-path);
+  # the building count and horizon come from that schema.
+  name: null
+  schema_path: null
+  schema_source: "campaign"
   includes_evs: true
-  includes_washing_machine_flexible_load: true
   seconds_per_time_step: 3600
 
 dec_pomdp:
@@ -40,22 +40,10 @@ official_training:
   baseline_comparison:
     mode: "project_local_citylearn_v2"
     internal_citylearn_v2_baseline: "evaluate_v2 written by every MADRL training run into objective_kpis/axis_baseline_comparison/baseline_gain_by_kpi"
-    benchmark_script: "CityLearn/scripts/benchmark_citylearn_v2_agents.py"
-    benchmark_agents_default:
-      - "baseline"
-      - "hour_rbc"
-    sb3_comparison_agents:
-      - "ppo"
-      - "sac"
-      - "a2c"
-    sb3_comparison_scripts:
-      ppo: "CityLearn/scripts/benchmark_citylearn_v2_ppo.py"
-      sac: "CityLearn/scripts/benchmark_citylearn_v2_sac.py"
-      a2c: "CityLearn/scripts/benchmark_citylearn_v2_a2c.py"
-    sb3_train_episodes: 50
-    schema_path: "CityLearn/data/datasets/citylearn_iquitos_2023_2025/schema.json"
+    # Same campaign schema as the MADRL runs (D-V6-117): no default path.
+    schema_path: null
     comparator: "CityLearn/scripts/compare_citylearn_v2_vs_v3_madrl.py"
-    rule: "PPO/SAC/A2C are implemented only as CityLearn v2 central-agent Stable-Baselines3 comparison baselines on the same local Iquitos schema, not as MADRL v3 agents."
+    rule: "The CityLearn v2 reference is the evaluate_v2 baseline written by every MADRL run on the same campaign schema. The SB3 PPO/SAC/A2C and benchmark_citylearn_v2_agents.py comparisons were retired on 2026-12-06 with the inherited package dataset (SPEC-016 D-V6-117)."
   best_selection_required_line: "Mejor algoritmo MADRL seleccionado: [HAPPO / MATD3 / MAAC]"
   execution: "sequential"
   cuda: true
@@ -68,7 +56,9 @@ official_training:
     parallel_envs: false
     parallel_envs_note: "Kept disabled for official comparisons because CityLearn v3 artifacts and v2/v3 baselines use one reproducible district rollout per MADRL/scenario."
   output_root: "outputs/latest_visible_training_output_root.txt"
-  launcher: "CityLearn/scripts/launch_citylearn_v3_official_training.ps1"
+  # The PS1 launchers of the v4 channel were deleted on 2026-12-06 (D-V6-117); the campaign is launched by the
+  # project CLI with the site schema.
+  launcher: null
   monitor: "CityLearn/scripts/monitor_citylearn_v3_official_training.ps1"
 
 reward:

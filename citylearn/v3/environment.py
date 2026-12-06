@@ -6,7 +6,6 @@ from pathlib import Path
 from typing import Any, Dict, Optional
 
 from citylearn.dec_pomdp import (
-    DEFAULT_17_BUILDING_EV_SCHEMA,
     CityLearnDecPOMDPEnv,
     make_citylearn_dec_pomdp,
 )
@@ -26,9 +25,17 @@ def make_citylearn_v3_env(
     use_citylearn_v3_reward: bool = True,
     **citylearn_kwargs,
 ) -> CityLearnDecPOMDPEnv:
-    """Build a CityLearn v3 Dec-POMDP for any CityLearn v2 schema."""
+    """Build a CityLearn v3 Dec-POMDP for any CityLearn v2 schema.
+
+    The schema is ``schema_path`` or ``config.schema_path``; one of them is required (SPEC-016 D-V6-117: no
+    default schema, so no retired building can be simulated).
+    """
 
     config = CityLearnV3ExperimentConfig() if config is None else config
+    schema = schema_path or config.schema_path
+    if schema is None or not str(schema).strip():
+        raise ValueError("make_citylearn_v3_env needs schema_path (or config.schema_path): there is no default "
+                         "schema (SPEC-016 D-V6-117)")
     merged_citylearn_kwargs = {**config.citylearn_kwargs, **citylearn_kwargs}
 
     if use_citylearn_v3_reward:
@@ -45,7 +52,7 @@ def make_citylearn_v3_env(
         merged_citylearn_kwargs["reward_function_kwargs"] = reward_kwargs
 
     return make_citylearn_dec_pomdp(
-        schema_path or config.schema_path,
+        schema,
         episode_time_steps=episode_time_steps or config.episode_time_steps,
         random_seed=seed,
         scenario=scenario,
@@ -55,39 +62,6 @@ def make_citylearn_v3_env(
         ),
         offline=True,
         **merged_citylearn_kwargs,
-    )
-
-
-def make_citylearn_v3_project_env(
-    config: Optional[CityLearnV3ExperimentConfig] = None,
-    *,
-    scenario: Optional[str] = None,
-    seed: Optional[int] = None,
-    episode_time_steps: Optional[int] = None,
-    reward_aggregation: Optional[str] = None,
-    normalize_observations: Optional[bool] = None,
-    madrl_algorithm: Optional[str] = None,
-    use_citylearn_v3_reward: bool = True,
-) -> CityLearnDecPOMDPEnv:
-    """Build the library's inherited default environment (earlier 17-building + EV Iquitos dataset).
-
-    Kept for older code and tests; it is not the current thesis input. The current campaign
-    (factura_v21, 14 buildings in the parent's ``data/campaigns/iquitos_v6_trial14``, SPEC-016
-    D-V6-62) calls :func:`make_citylearn_v3_env` with an explicit ``schema_path``.
-    """
-
-    config = CityLearnV3ExperimentConfig() if config is None else config
-
-    return make_citylearn_v3_env(
-        config,
-        schema_path=DEFAULT_17_BUILDING_EV_SCHEMA,
-        scenario=scenario,
-        seed=seed,
-        episode_time_steps=episode_time_steps,
-        reward_aggregation=reward_aggregation,
-        normalize_observations=normalize_observations,
-        madrl_algorithm=madrl_algorithm,
-        use_citylearn_v3_reward=use_citylearn_v3_reward,
     )
 
 

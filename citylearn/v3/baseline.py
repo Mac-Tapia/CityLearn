@@ -92,7 +92,7 @@ def uncontrolled_ev_charging(buildings, electric_vehicles, *, hours: float = Non
         last_connected[ev_id] = t
         # As the runtime (simulate_unconnected_ev_soc keeps a vehicle that is still connected at t - 1): a
         # vehicle moved from one socket to another without an hour away makes no trip; its CSV trip row is
-        # ignored, as in the simulation (queue artefact reported 2026-12-04, iquitos_v6_trial14 B17 step 24).
+        # ignored, as in the simulation (queue artefact reported 2026-12-04, iquitos_v6_trial14 Building_13 step 24).
         new = not moved and (t == 0 or states[t - 1] != 1 or ids[t - 1] != ev_id)
         _charge_step(out[name], t, h, charger, evs[ev_id].battery, soc, ev_id,
                      max(float(trips[t]), 0.0) if new else None, charger_eff, per_charger, name, degraded,

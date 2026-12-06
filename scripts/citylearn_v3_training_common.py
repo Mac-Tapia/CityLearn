@@ -480,7 +480,8 @@ def install_noop_wandb() -> None:
 
 
 def add_common_citylearn_args(parser: argparse.ArgumentParser) -> None:
-    parser.add_argument("--schema-path", default=None, help="Optional CityLearn v2 schema path.")
+    # SPEC-016 D-V6-117: required, there is no default schema (no retired building can be trained on).
+    parser.add_argument("--schema-path", required=True, help="Schema of the site's split (required, no default).")
     parser.add_argument("--scenario", default="E1", help="CityLearn v3 scenario label.")
     parser.add_argument("--seed", default=0, type=int, help="Random seed.")
     parser.add_argument("--episode-time-steps", default=8760, type=int, help="Episode length for the launcher.")
@@ -693,8 +694,8 @@ def effective_matd3_per_policy_buffer_size(
 
     The marlbenchmark/off-policy ``MlpReplayBuffer`` allocates one
     ``MlpPolicyBuffer`` per policy when ``share_policy=False``. CityLearn v3
-    uses one decentralized actor policy per agent (``num_agents``: 14 in
-    iquitos_v6_trial14, 17 up to trial13), so a CLI ``--buffer-size 2000000`` would
+    uses one decentralized actor policy per agent (``num_agents``: one per building of the site
+    schema, 14 in Iquitos), so a CLI ``--buffer-size 2000000`` would
     otherwise allocate ``num_agents``× that many transitions and OOM-kill the process.
     """
     total_buffer = max(1, int(total_buffer))
@@ -1251,7 +1252,8 @@ def count_csv_rows(path: Path) -> int:
 
 
 # Unwritten trace rows an adapter may hold before it appends them to data/trace.csv (D-M3-20): ~0.5 GiB of
-# 579-column rows, against ~6 GiB for the whole 8760-step episode of 17 agents (sized on the 17-building trial13).
+# 579-column rows, against ~6 GiB for the whole 8760-step episode (sized in 2026 on the inherited package dataset,
+# since retired, D-V6-117; the trace grows with the agents of the site schema).
 TRACE_FLUSH_ROWS = 10000
 
 
@@ -5338,11 +5340,14 @@ def colab_training_globals_defaults(
     output_root: Path,
     *,
     python_executable: str,
+    schema_path: Path,
     n_episodes: int = 50,
     episode_steps: int = 8760,
     seed: int = 0,
 ) -> Dict[str, Any]:
-    """Official two_phase_happo notebook globals (cell 6.1) for cell 7.2 bootstrap."""
+    """Official two_phase_happo notebook globals (cell 6.1) for cell 7.2 bootstrap.
+
+    ``schema_path`` is required (SPEC-016 D-V6-117: no default schema)."""
     repo = Path(repo)
     output_root = Path(output_root)
     usable_vcpus = _detect_usable_vcpus()
@@ -5372,9 +5377,7 @@ def colab_training_globals_defaults(
         "RESUME_OUTPUT_ROOT": str(output_root),
         "PYTHON": python_executable,
         "PROJECT_PYTHON": python_executable,
-        "SCHEMA_PATH": str(
-            repo / "CityLearn/data/datasets/citylearn_iquitos_2023_2025/schema.json"
-        ),
+        "SCHEMA_PATH": str(schema_path),
         "LAUNCHER": str(launcher),
         "MONITOR": str(repo / "CityLearn/scripts/colab_a100_live_monitor.py"),
         "PROTOCOL_GUARD": str(repo / "CityLearn/scripts/colab_protocol_guard.py"),
@@ -5522,7 +5525,8 @@ def bootstrap_colab_notebook_cell_72(
 
     Discovers Drive workspace + OUTPUT_ROOT, prints skip/resume plan, and returns
     notebook globals plus launcher argv. Requires Colab with Drive already mounted
-    (celda 1.5 si el runtime se reinicio).
+    (celda 1.5 si el runtime se reinicio). The schema is the train split of the configured dataset
+    (configs/experiments/iquitos.yaml dataset_root, SPEC-016 D-V6-117: no default schema).
     """
     import sys
 
@@ -5575,10 +5579,16 @@ def bootstrap_colab_notebook_cell_72(
         )
 
     sync_output_root_pointer_files(repo, output_root, gdrive_root=gdrive_root)
+    import yaml
+    dataset_root = (yaml.safe_load((Path(repo) / "configs/experiments/iquitos.yaml").read_text(encoding="utf-8"))
+                    or {}).get("dataset_root")
+    if not dataset_root:
+        raise RuntimeError("configs/experiments/iquitos.yaml names no dataset_root: there is no default schema")
     globals_map = colab_training_globals_defaults(
         repo,
         output_root,
         python_executable=python_executable,
+        schema_path=Path(repo) / dataset_root / "splits/train_2023/schema.json",
     )
     globals_map["GDRIVE_ROOT"] = str(gdrive_root)
 
@@ -7069,8 +7079,8 @@ def _write_statistical_comparison_artifacts(
 def results_schema_path(args) -> Optional[str]:
     """Audit L-5 (WP-ALG, 2026-12-04): the schema a run was built on, for a later replay of its trace.
 
-    The resolved --schema-path, or None when the launcher ran on the adapter's default schema
-    (citylearn.dec_pomdp.DEFAULT_17_BUILDING_EV_SCHEMA); generate_citylearn_v3_building_detail_report reads it.
+    The resolved --schema-path (required since SPEC-016 D-V6-117; None only for a run of an older launcher);
+    generate_citylearn_v3_building_detail_report reads it.
     """
     value = getattr(args, "schema_path", None)
     return str(Path(value).resolve()) if value else None
@@ -7514,7 +7524,7 @@ def _csv_read_cache(schema_path: Optional[str]):
     """Monkey-patch pd.read_csv with a two-level cache during CityLearnEnv init.
 
     CityLearn's loading.py reads weather.csv, carbon_intensity.csv and pricing.csv
-    once per building (17 times each). This context manager intercepts pd.read_csv,
+    once per building (N times each). This context manager intercepts pd.read_csv,
     serves repeated reads from an in-process dict, and persists the full cache to a
     pickle keyed by schema SHA256 so that subsequent training runs skip all CSV I/O.
     Cache TTL is 24 hours; any schema change (new SHA256) invalidates the cache.
@@ -7795,33 +7805,23 @@ class CityLearnV3BackendAdapter:
         if scenario is None or not str(scenario).strip():
             raise ValueError("CityLearnV3BackendAdapter needs scenario (E1, E2 or E3); there is no default")
         ensure_project_paths()
-        from citylearn.v3 import make_citylearn_v3_env, make_citylearn_v3_project_env
+        from citylearn.v3 import make_citylearn_v3_env
 
         self.normalize_observations = bool(normalize_observations)
 
-        _resolved_schema = schema_path
-        if not _resolved_schema:
-            from citylearn.dec_pomdp import DEFAULT_17_BUILDING_EV_SCHEMA
-            _resolved_schema = str(DEFAULT_17_BUILDING_EV_SCHEMA)
+        # SPEC-016 D-V6-117: the schema of the site's split is required; there is no default schema.
+        if not schema_path or not str(schema_path).strip():
+            raise ValueError("CityLearnV3BackendAdapter needs schema_path: there is no default schema (D-V6-117)")
 
-        with _csv_read_cache(_resolved_schema):
-            if schema_path:
-                self.env = make_citylearn_v3_env(
-                    schema_path=schema_path,
-                    scenario=scenario,
-                    seed=seed,
-                    episode_time_steps=episode_time_steps,
-                    madrl_algorithm=algorithm,
-                    normalize_observations=self.normalize_observations,
-                )
-            else:
-                self.env = make_citylearn_v3_project_env(
-                    scenario=scenario,
-                    seed=seed,
-                    episode_time_steps=episode_time_steps,
-                    madrl_algorithm=algorithm,
-                    normalize_observations=self.normalize_observations,
-                )
+        with _csv_read_cache(schema_path):
+            self.env = make_citylearn_v3_env(
+                schema_path=schema_path,
+                scenario=scenario,
+                seed=seed,
+                episode_time_steps=episode_time_steps,
+                madrl_algorithm=algorithm,
+                normalize_observations=self.normalize_observations,
+            )
 
         # Cache stable env traversal — identity never changes after init; avoids wrapper
         # traversal in every step-level hot path (_record_step, _write_live_progress, etc.)

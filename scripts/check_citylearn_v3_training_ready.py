@@ -82,22 +82,15 @@ def _pip_check() -> str:
     return output
 
 
-def _citylearn_v3_smoke(schema_path: Optional[str], scenario: str) -> Dict[str, Any]:
-    from citylearn.v3 import describe_environment, make_citylearn_v3_env, make_citylearn_v3_project_env
+def _citylearn_v3_smoke(schema_path: str, scenario: str) -> Dict[str, Any]:
+    from citylearn.v3 import describe_environment, make_citylearn_v3_env
 
-    if schema_path:
-        env = make_citylearn_v3_env(
-            schema_path=schema_path,
-            scenario=scenario,
-            seed=0,
-            episode_time_steps=4,
-        )
-    else:
-        env = make_citylearn_v3_project_env(
-            scenario=scenario,
-            seed=0,
-            episode_time_steps=4,
-        )
+    env = make_citylearn_v3_env(
+        schema_path=schema_path,
+        scenario=scenario,
+        seed=0,
+        episode_time_steps=4,
+    )
 
     try:
         observations, infos = env.reset(seed=0)
@@ -127,11 +120,11 @@ def _citylearn_v3_smoke(schema_path: Optional[str], scenario: str) -> Dict[str, 
         env.close()
 
 
-def _schema_ev_charger_counts(schema_path: Optional[str] = None) -> Dict[str, int]:
+def _schema_ev_charger_counts(schema_path: str) -> Dict[str, int]:
     """Bidirectional and charge-only charger counts declared by the schema the environment was built from."""
-    from citylearn.dec_pomdp import DEFAULT_17_BUILDING_EV_SCHEMA, resolve_citylearn_schema_path
+    from citylearn.dec_pomdp import resolve_citylearn_schema_path
 
-    resolved = Path(resolve_citylearn_schema_path(schema_path or DEFAULT_17_BUILDING_EV_SCHEMA))
+    resolved = Path(resolve_citylearn_schema_path(schema_path))
     with resolved.open("r", encoding="utf-8") as f:
         schema = json.load(f)
     counts = {"bidirectional": 0, "charge_only": 0}
@@ -185,8 +178,8 @@ def _ev_action_bounds_summary(env: Any, expected: Optional[Dict[str, int]] = Non
                         f"{getattr(building, 'name', 'building')}/{charger_id}: charge-only action low={low_limit}, expected=0.0"
                     )
 
-    # The expected counts come from the schema (31/154 in the 17-building library dataset, 62/78 in
-    # iquitos_v6_trial14): the environment must expose one action per declared charger with its direction.
+    # The expected counts come from the site schema passed with --schema-path: the environment must expose
+    # one action per declared charger with its direction.
     if expected is not None:
         if bidirectional_action_count != expected["bidirectional"]:
             errors.append(f"environment: bidirectional EV actions={bidirectional_action_count}, "
@@ -205,10 +198,10 @@ def _ev_action_bounds_summary(env: Any, expected: Optional[Dict[str, int]] = Non
     }
 
 
-def _schema_dataset_integrity(schema_path: Optional[str] = None) -> Dict[str, Any]:
-    from citylearn.dec_pomdp import DEFAULT_17_BUILDING_EV_SCHEMA, resolve_citylearn_schema_path
+def _schema_dataset_integrity(schema_path: str) -> Dict[str, Any]:
+    from citylearn.dec_pomdp import resolve_citylearn_schema_path
 
-    resolved = Path(resolve_citylearn_schema_path(schema_path or DEFAULT_17_BUILDING_EV_SCHEMA))
+    resolved = Path(resolve_citylearn_schema_path(schema_path))
     if not resolved.exists():
         raise FileNotFoundError(resolved)
 
@@ -464,7 +457,7 @@ def _schema_dataset_integrity(schema_path: Optional[str] = None) -> Dict[str, An
 
 
 def _citylearn_v3_training_adapter_normalization_smoke(
-    schema_path: Optional[str],
+    schema_path: str,
     scenario: str,
 ) -> Dict[str, Any]:
     from citylearn_v3_training_common import CityLearnV3BackendAdapter
@@ -618,8 +611,8 @@ def main() -> int:
     )
     parser.add_argument(
         "--schema-path",
-        default=None,
-        help="Optional CityLearn schema path to smoke-test instead of the project default dataset.",
+        required=True,
+        help="CityLearn schema of the site to check; there is no default dataset (SPEC-016 D-V6-117).",
     )
     parser.add_argument(
         "--scenario",
