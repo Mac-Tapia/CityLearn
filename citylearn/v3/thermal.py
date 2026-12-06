@@ -340,8 +340,46 @@ class ISO13790Building(DynamicsBuilding):
                 stored = np.nextafter(stored, np.float32(0.0))
             self.energy_simulation.cooling_demand[self.time_step] = stored
 
+    def _controls_heating(self) -> bool:
+        """SPEC-017 FR-017.6: the building controls a heating device (a cold site of the sierra or the altiplano)."""
+        return (('heating_device' in self.active_actions or 'cooling_or_heating_device' in self.active_actions)
+                and self.simulate_dynamics and getattr(self, 'heating_device', None) is not None)
+
     def update_heating_demand(self, action: float):
-        """Iquitos buildings have no heating (SPEC-016); the heating demand stays at its data value."""
+        """SPEC-017 FR-017.6: heating, symmetric to cooling, for any climate. In heating mode (hvac_mode 2 or 3) the
+        action is the fraction of the device's nominal electric power, capped by a thermostat at set point + comfort
+        band. Outside heating mode, or without a controlled heating device (Iquitos, SPEC-016), the heating demand
+        stays at its data value."""
+        if not self._controls_heating() or self.energy_simulation.hvac_mode[self.time_step] not in [2, 3]:
+            return
+        from citylearn.energy_model import HeatPump
+        device, theta_e = self.heating_device, self.weather.outdoor_dry_bulb_temperature[self.time_step]
+        electric_power = max(0.0, float(action))*device.nominal_power*self.algorithm_action_based_time_step_hours_ratio
+        demand = device.get_max_output_power(theta_e, heating=True, max_electric_power=electric_power) \
+            if isinstance(device, HeatPump) else device.get_max_output_power(max_electric_power=electric_power)
+        demand = min(float(np.asarray(demand, dtype=float).reshape(-1)[0]), self._heating_thermostat_limit_kwh())
+        stored = np.float32(demand)              # the series is float32: never round above the device output
+        if float(stored) > demand:
+            stored = np.nextafter(stored, np.float32(0.0))
+        self.energy_simulation.heating_demand[self.time_step] = stored
+
+    def _heating_thermostat_limit_kwh(self) -> float:
+        """Thermal kWh that bring the air to set point + comfort band, no further (the heating twin of
+        ``_thermostat_limit_kwh``); the as-billed heating of the data is never cut."""
+        d, t = self.dynamics, self.time_step
+        band = getattr(self.energy_simulation, 'comfort_band', None)
+        band = float(band[t]) if band is not None and t < len(band) and np.isfinite(band[t]) and band[t] > 0 \
+            else DEFAULT_COMFORT_BAND_C
+        ceiling = d.set_point + band
+        theta_e, phi_int, phi_sol, _ = self._drivers()
+        free, _ = d.network.air(d.theta_m, theta_e, phi_int, phi_sol, 0.0)
+        sensible = 0.0
+        if free < ceiling:
+            probe = 10.0*d.params.a_f            # ISO 13790 C.4: the air node is affine in phi_hc
+            heated, _ = d.network.air(d.theta_m, theta_e, phi_int, phi_sol, probe)
+            sensible = probe*(ceiling - free)/(heated - free)
+        as_billed = float(self.energy_simulation.heating_demand_without_control[t])
+        return max(as_billed, max(0.0, sensible)/1000.0)
 
     def _drivers(self):
         """(outdoor air C, internal gains W, solar gains W, latent load W) of the current step."""
@@ -380,10 +418,14 @@ class ISO13790Building(DynamicsBuilding):
         sim = self.energy_simulation
         theta_e, phi_int, phi_sol, latent = self._drivers()
         sensible = max(0.0, float(sim.cooling_demand[t])*1000.0 - latent)
-        if sensible <= NO_COOLING_W:
+        # SPEC-017 FR-017.6: delivered heating is sensible heat to the air node (only with a controlled heating device)
+        heating = max(0.0, float(sim.heating_demand[t])*1000.0) if self._controls_heating() else 0.0
+        if sensible <= NO_COOLING_W and heating <= NO_COOLING_W:
             theta_air, d.theta_m = _no_cooling(d.network, d.opened_network, d.theta_m, theta_e, phi_int, phi_sol)
         else:
-            theta_air, d.theta_m = d.network.air(d.theta_m, theta_e, phi_int, phi_sol, -sensible)
+            theta_air, d.theta_m = d.network.air(d.theta_m, theta_e, phi_int, phi_sol,
+                                                 (heating if heating > NO_COOLING_W else 0.0)
+                                                 - (sensible if sensible > NO_COOLING_W else 0.0))
         sim.indoor_dry_bulb_temperature[t] = theta_air
         # SPEC-015 D-M3-23: the agents observe, and the comfort penalty prices, the step after this one, whose
         # slot still held the uncontrolled data temperature; it starts at the air the control left (the next
