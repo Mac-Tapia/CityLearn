@@ -142,22 +142,15 @@ class CityLearnDecPOMDPEnv(ParallelEnv):
                                         "month": months,
                                         "rate": np.asarray(table["demand_usd_kw_month"],
                                                            dtype=float)[start:start + months.size]})
-            # SPEC-016 D-V6-97: per-charger factors of the direct CO2 term and the uncontrolled run's avoided CO2.
+            # SPEC-016 D-V6-97 (owner 2026-12-05): per-class factors of the direct CO2 term and the uncontrolled run's
+            # avoided CO2, from the trip energy its batteries served (its own queue, the runtime's arrival physics).
             ev_direct_series = None
             if hasattr(reward_function, "attach_ev_direct_factors"):
                 factors = reward_function.ev_direct_factors(getattr(core, "schema", None) or {}, buildings)
                 reward_function.attach_ev_direct_factors(factors)
-                grid = (getattr(core, "_uncontrolled_ev_charging", None) or {}).get("_charger_grid_kwh") or {}
-                ev_direct_series = []
-                for b, row in zip(buildings, factors):
-                    series = None
-                    for charger_id, (kg_per_kwh, efficiency) in row.items():
-                        kwh = grid.get(f"{b.name}/{charger_id}")
-                        if kwh is None:
-                            continue
-                        part = np.asarray(kwh, dtype=float) * efficiency * kg_per_kwh
-                        series = part if series is None else series[:part.size] + part[:series.size]
-                    ev_direct_series.append(series)
+                served = (getattr(core, "_uncontrolled_ev_charging", None) or {}).get("_served_trip_kwh_by_class") or {}
+                ev_direct_series = [reward_function.ev_direct_series(row, served.get(b.name) or {})
+                                    for b, row in zip(buildings, factors)]
             reward_function.set_baseline_series(
                 [uncontrolled_net_series(b) for b in buildings],
                 [np.asarray(b.pricing.electricity_pricing, dtype=float) for b in buildings],

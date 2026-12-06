@@ -203,6 +203,14 @@ CITYLEARN_V2_KPI_GROUPS: Mapping[str, Mapping[str, tuple[str, ...]]] = {
         "ev_charger_utilization": (
             "district_ev_queue_charger_utilization_ratio",
         ),
+        # D-V6-92: utilization of the unidirectional and of the bidirectional sockets (audit 2026-12-05, M-7);
+        # extracted, outside OBJECTIVE_AXES (configs/evaluation/kpis.yaml copies the axes 1:1)
+        "ev_charger_utilization_unidirectional": (
+            "district_ev_queue_charger_utilization_unidirectional_ratio",
+        ),
+        "ev_charger_utilization_bidirectional": (
+            "district_ev_queue_charger_utilization_bidirectional_ratio",
+        ),
     },
     "emissions": {
         "carbon_emissions": (
@@ -351,6 +359,8 @@ LEGACY_VALUE_FALLBACKS: Mapping[str, tuple[str, ...]] = {
     "ev_wait_hours_mean": ("ev_wait_hours_mean",),  # D-V6-92
     "ev_energy_not_delivered": ("ev_energy_not_delivered_kwh",),  # D-V6-92
     "ev_charger_utilization": ("ev_charger_utilization_ratio",),  # D-V6-92
+    "ev_charger_utilization_unidirectional": ("ev_charger_utilization_unidirectional_ratio",),  # D-V6-92
+    "ev_charger_utilization_bidirectional": ("ev_charger_utilization_bidirectional_ratio",),  # D-V6-92
     "carbon_emissions": ("carbon_emissions_total",),
     "carbon_emissions_control": ("carbon_emissions_control_total_kgco2",),
     "carbon_emissions_baseline": ("carbon_emissions_baseline_total_kgco2",),

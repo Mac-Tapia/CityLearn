@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Any, List, Mapping, Tuple, Union
+from typing import TYPE_CHECKING, Any, List, Mapping, Optional, Tuple, Union
 
 import numpy as np
 
@@ -266,12 +266,23 @@ class CityLearnRuntimeService:
 
     @staticmethod
     def _endogenous_arrival(ev, simulation, connection_step: int, *, last_step: bool = True) -> Tuple[float, float]:
-        """(arrival SOC, unserved trip kWh): last real SOC minus the trip energy of the connection row of the CSV.
+        """(arrival SOC, unserved trip kWh) of :meth:`_endogenous_trip`."""
+        soc, _, unserved = CityLearnRuntimeService._endogenous_trip(ev, simulation, connection_step,
+                                                                   last_step=last_step)
+        return soc, unserved
+
+    @staticmethod
+    def _endogenous_trip(ev, simulation, connection_step: int, *,
+                         last_step: bool = True) -> Tuple[float, float, float]:
+        """(arrival SOC, served trip kWh, unserved trip kWh): last real SOC minus the trip energy of the connection
+        row of the CSV.
 
         The battery only gives energy down to its minimum SOC, 1 - depth_of_discharge (the same floor the charger
         observation reports as ``min_capacity``). The part of the trip it cannot cover is not taken from the battery:
         it is returned as unserved trip energy, which the runtime records per building (KPI and reward service
-        term). Before 2026-12-04 the SOC was clipped at 0 and that energy disappeared.
+        term). Before 2026-12-04 the SOC was clipped at 0 and that energy disappeared. The served part is the trip the
+        battery drove electrically, the base of the direct CO2 avoided by the EVs (SPEC-016 D-V6-97, owner
+        2026-12-05).
         """
         trips = getattr(simulation, 'electric_vehicle_trip_kwh', None)
         trip = float(trips[connection_step]) if trips is not None and 0 <= connection_step < len(trips) else 0.0
@@ -286,7 +297,36 @@ class CityLearnRuntimeService:
         soc_min = 1.0 - dod
         usable_kwh = max(0.0, last - soc_min)*capacity
         served_kwh = min(trip, usable_kwh)
-        return float(np.clip(last - served_kwh/capacity, 0.0, 1.0)), float(trip - served_kwh)
+        return float(np.clip(last - served_kwh/capacity, 0.0, 1.0)), float(served_kwh), float(trip - served_kwh)
+
+    @staticmethod
+    def _vehicle_class(env, ev) -> Optional[str]:
+        """Class of a vehicle (schema ``electric_vehicles_def.<name>.vehicle_class``), None when not declared."""
+        defs = (getattr(env, 'schema', None) or {}).get('electric_vehicles_def') or {}
+        kind = (defs.get(ev.name) or {}).get('vehicle_class')
+        return None if kind is None else str(kind)
+
+    @staticmethod
+    def _record_served_trip(building, step: int, kwh: float, kind: Optional[str]) -> None:
+        """SPEC-016 D-V6-97 (owner 2026-12-05): adds the trip energy the battery served (kWh) to the building's
+        series of the vehicle class at ``step`` (``_ev_served_trip_kwh_by_class``, reset with the building every
+        episode, episode-relative steps of the window, D-V6-93). The same step as the unserved part: the step
+        before the connection, or 0 for a connection at the first step of the episode."""
+        if building is None or not kwh > 0.0:
+            return
+        length = max(int(step) + 1, int(getattr(building.episode_tracker, 'episode_time_steps', 0) or 0))
+        table = getattr(building, '_ev_served_trip_kwh_by_class', None)
+        if table is None:
+            table = {}
+            building._ev_served_trip_kwh_by_class = table
+        series = table.get(kind)
+        if series is None or len(series) <= step:
+            grown = np.zeros(length, dtype=float)
+            if series is not None:
+                grown[:len(series)] = series
+            series = grown
+            table[kind] = series
+        series[step] += float(kwh)
 
     @staticmethod
     def _endogenous_soc(ev, simulation, connection_step: int, *, last_step: bool = True) -> float:
@@ -414,9 +454,11 @@ class CityLearnRuntimeService:
                                         # connection at the first step of the episode is set here
                                         soc_value = None
                                         if env.time_step == 0:
-                                            soc_value, unserved = self._endogenous_arrival(
+                                            soc_value, served, unserved = self._endogenous_trip(
                                                 ev, sim, env.time_step, last_step=False)
                                             self._record_unserved_trip(building, env.time_step, unserved)
+                                            self._record_served_trip(building, env.time_step, served,
+                                                                     self._vehicle_class(env, ev))
                                     else:
                                         soc_value = _resolve_arrival_soc(sim, env.time_step, prev_state, prev_ev_id, ev_id)
                                     if soc_value is not None:
@@ -485,9 +527,10 @@ class CityLearnRuntimeService:
                 if is_connecting:
                     found_in_charger = True
                     if endogenous:            # D-V6-41: last real SOC minus the trip, on the step before connecting
-                        soc, unserved = self._endogenous_arrival(ev, sim, t + 1)
+                        soc, served, unserved = self._endogenous_trip(ev, sim, t + 1)
                         ev.battery.force_set_soc(soc)
                         self._record_unserved_trip(owner, t, unserved)
+                        self._record_served_trip(owner, t, served, self._vehicle_class(env, ev))   # D-V6-97
                         break
                     soc = soc_now if is_incoming else soc_next
                     if 0 <= soc <= 1:

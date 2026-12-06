@@ -2391,6 +2391,9 @@ class Building(Environment):
         # SPEC-016 D-V6-41 (2026-12-04): trip energy the vehicles of this building could not take from their
         # battery above its minimum SOC (internal/runtime.py _endogenous_arrival), per time step in kWh.
         self._ev_unserved_trip_kwh = np.zeros(self.episode_tracker.episode_time_steps, dtype=float)
+        # SPEC-016 D-V6-97 (owner 2026-12-05): trip energy the batteries served, per vehicle class and time step
+        # (internal/runtime.py _record_served_trip), the base of the direct CO2 avoided by the EVs.
+        self._ev_served_trip_kwh_by_class = {}
         self._ev_trip_table = None   # SPEC-016 D-V6-93: next-trip table of this episode window (building_ops)
         self.__net_electricity_consumption_cost = np.zeros(self.episode_tracker.episode_time_steps, dtype='float32')
         self.__power_outage_signal = self.reset_power_outage_signal()

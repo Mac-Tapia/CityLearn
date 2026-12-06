@@ -7,7 +7,8 @@ A tiny synthetic hourly schema (one building, two moto sockets, one bidirectiona
 - one vehicle is never on two sockets, a released socket rests one hour (the KPI sees the departure);
 - the waiting EVs and their energy are observed per class (D-V6-91) and the service KPIs are exported (D-V6-92);
 - the charger data follow the episode window (D-V6-93);
-- the direct CO2 avoided by the EVs and the grid minus direct CO2 are exported with baseline and delta (D-V6-97).
+- the direct CO2 avoided by the EVs (trips served by their batteries) and the grid minus direct CO2 are exported
+  with baseline and delta (D-V6-97).
 """
 from __future__ import annotations
 
@@ -263,8 +264,8 @@ def test_charger_data_follow_the_episode_window(tmp_path):
 
 
 def test_direct_co2_avoided_by_the_evs_has_its_known_value(tmp_path):
-    # D-V6-97: every moto session (18) refills its 2 kWh trip and the pickup (3 days) its 10 kWh; the pickup
-    # discharges 2 x 2 kWh by V2G and recharges them, so its net charged energy stays 10 kWh a day
+    # D-V6-97 (owner 2026-12-05): every moto session (18) drives its 2 kWh trip on battery and the pickup (3 days)
+    # its 10 kWh; the pickup's V2G cycle (2 x 2 kWh returned and recharged) is not a trip and does not count
     env = _run(_env(tmp_path), 1.0, pickup=lambda t: -0.2 if t % 24 in (8, 9) else 1.0)
     frame = env.evaluate_v2().set_index(['level', 'name', 'cost_function'])['value']
     expected = 6*DAYS*MOTO_TRIP/0.04*0.05 + DAYS*PICKUP_TRIP/0.25*0.25          # 45 + 30 = 75 kgCO2
@@ -277,10 +278,13 @@ def test_direct_co2_avoided_by_the_evs_has_its_known_value(tmp_path):
 
 
 def test_direct_co2_baseline_and_delta_exist(tmp_path):
-    # D-V6-97: the uncontrolled reference serves every session too (nominal power), so the baseline is the same
-    # 75 kgCO2 and the delta 0; with zero actions nothing is charged and the delta is -75
+    # D-V6-97 (owner 2026-12-05: trips served by the EV batteries): the uncontrolled reference serves every session
+    # too (nominal power), so the baseline is the same 75 kgCO2 and the delta 0. With zero actions nothing is charged:
+    # the two first motos hold their sockets all day (never full), the other sessions leave unserved and carry their
+    # trip; moto_01/02 serve 2 kWh on day 0 and 1.6 kWh on day 1 (down to the 0.1 floor): 7.2 kWh = 9 kg; the pickup
+    # serves its three 10 kWh trips from its battery: 30 kg. Delta = 39 - 75 = -36 kgCO2.
     names = ('ev_avoided_direct', 'net_direct_indirect')
-    for actions, delta in ((1.0, 0.0), (0.0, -75.0)):
+    for actions, delta in ((1.0, 0.0), (0.0, -36.0)):
         env = _run(_env(tmp_path/str(actions)), actions, pickup=actions)
         frame = env.evaluate_v2().set_index(['level', 'name', 'cost_function'])['value']
         for stem in names:

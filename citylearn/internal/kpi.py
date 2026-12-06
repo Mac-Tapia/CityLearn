@@ -328,42 +328,39 @@ class CityLearnKPIService:
     def _ev_co2_avoided_direct(self, building_name: Optional[str]) -> Optional[Tuple[float, float]]:
         """SPEC-016 D-V6-97 (owner, 2026-12-05): direct CO2 avoided by the EVs, (control, baseline) in kgCO2.
 
-        Per vehicle class: max(0, energy charged into the EV batteries - energy they discharged by V2G) / kwh_per_km
-        x tailpipe_co2_kg_per_km (schema ``electric_vehicle_classes``, written from ev_v6.yaml), summed over the
-        classes of a building (``building_name``) or of the district (None) up to the current step. Battery-side
-        energy = charger grid energy x charger efficiency when charging, / efficiency when discharging (declared:
-        the battery's own losses are not separated). The baseline is the uncontrolled reference of D-V6-70/D-V6-90
-        (immediate nominal charging, no V2G). None without the class factors in the schema.
+        Owner 2026-12-05 («el CO2 directo es por cambio de VE de combustión interna»): the tailpipe CO2 the combustion
+        vehicle each EV replaces would emit over the km of the trips the EV batteries served: per vehicle class,
+        served trip kWh (internal/runtime.py _endogenous_trip / _record_served_trip, the part of each trip the
+        battery covered above its 1 - DoD floor) / kwh_per_km x tailpipe_co2_kg_per_km (schema
+        ``electric_vehicle_classes``, written from ev_v6.yaml), summed over the classes of a building
+        (``building_name``) or of the district (None) up to the current step. Unserved trip energy, charging without
+        a later trip, V2G cycles, losses and the final SOC do not count. The baseline is the same quantity in the
+        uncontrolled reference of D-V6-70/D-V6-90 (its own queue, immediate nominal charging, no V2G;
+        ``_served_trip_kwh_by_class``). The district is the sum of its buildings; every term is >= 0, as the reward
+        term ``carbon_ev_direct`` (citylearn.v3.reward) of each step, which uses the same served energy and factors.
+        None without the class factors in the schema.
         """
         env = self.env
         schema = getattr(env, 'schema', None) or {}
         classes = schema.get('electric_vehicle_classes') or {}
-        factors = {k: (float(v['kwh_per_km']), float(v['tailpipe_co2_kg_per_km'])) for k, v in classes.items()
+        factors = {k: float(v['tailpipe_co2_kg_per_km'])/float(v['kwh_per_km']) for k, v in classes.items()
                    if isinstance(v, Mapping) and v.get('kwh_per_km') and v.get('tailpipe_co2_kg_per_km') is not None}
         if not factors:
             return None
-        reference = (getattr(env, '_uncontrolled_ev_charging', None) or {}).get('_charger_grid_kwh') or {}
-        control, baseline = {}, {}
+        reference = (getattr(env, '_uncontrolled_ev_charging', None) or {}).get('_served_trip_kwh_by_class') or {}
+
+        def avoided(served, t_final):
+            return float(sum(float(np.asarray(served[k], dtype='float64')[:t_final + 1].sum())*f
+                             for k, f in factors.items() if served.get(k) is not None))
+
+        total_control, total_baseline = 0.0, 0.0
         for building in env.buildings:
             if building_name is not None and building.name != building_name:
                 continue
             t_final = int(max(building.time_step, 0))
-            declared = ((schema.get('buildings') or {}).get(building.name) or {}).get('chargers') or {}
-            for charger in building.electric_vehicle_chargers or []:
-                kind = ((declared.get(charger.charger_id) or {}).get('hardware') or {}).get('vehicle_class')
-                if kind not in factors:
-                    continue
-                efficiency = max(float(charger.efficiency or 1.0), 1e-9)
-                consumption = np.asarray(charger.electricity_consumption[0:t_final + 1], dtype='float64')
-                control[kind] = control.get(kind, 0.0) + float(np.clip(consumption, 0.0, None).sum())*efficiency \
-                    - float(np.clip(-consumption, 0.0, None).sum())/efficiency
-                grid = reference.get(f'{building.name}/{charger.charger_id}')
-                if grid is not None:
-                    baseline[kind] = baseline.get(kind, 0.0) + float(np.asarray(grid)[:t_final + 1].sum())*efficiency
-
-        def avoided(energy):
-            return float(sum(max(0.0, kwh)/factors[k][0]*factors[k][1] for k, kwh in energy.items()))
-        return avoided(control), avoided(baseline)
+            total_control += avoided(getattr(building, '_ev_served_trip_kwh_by_class', None) or {}, t_final)
+            total_baseline += avoided(reference.get(building.name) or {}, t_final)
+        return total_control, total_baseline
 
     def _ev_co2_rows(self, building_name: Optional[str], level: str, grid_control: float,
                      grid_baseline: float) -> List[Dict[str, object]]:

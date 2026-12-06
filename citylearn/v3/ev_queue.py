@@ -3,6 +3,8 @@
 #   D-V6-91: waiting EVs and their pending energy per building and class (observation of the v3 layer)
 #   D-V6-92: service KPIs of the online queue (sessions, served share, wait, energy not delivered, utilization)
 #   D-V6-96: a pickup releases its bidirectional socket when full and not discharged by the agent, or at departure
+#   Audit 2026-12-05: drop before admit (M-2), arrivals table checked (M-3), utilization without the terminal step
+#   (M-1), full up to the degraded capacity (D-4), bidirectional only by a declared discharging power (D-2)
 """Online EV charging queue of the CityLearn v3 layer (SPEC-016 D-V6-90 to D-V6-92, D-V6-96).
 
 The dataset builder (uc3m/application/dataset/ev_queue.py, tools/dataset/write_ev_v6.py) draws the random daily
@@ -75,7 +77,7 @@ class QueueSession:
 class Socket:
     building: str
     kind: str
-    index: int                   # position among the building's chargers
+    index: int                   # global position in OnlineEvQueue.chargers (every building), not per building
     bidirectional: bool = False
     connected: Optional[QueueSession] = None
     incoming: Optional[QueueSession] = None
@@ -88,9 +90,12 @@ class QueueCore:
 
     def __init__(self, sessions: List[QueueSession], sockets: List[Socket], *, params: Mapping[str, ClassParams],
                  thresholds: Mapping[str, Optional[float]], capacities: Mapping[str, float],
-                 reserve: float, start: int, steps: int, gap: int = DEFAULT_GAP_STEPS):
+                 reserve: float, start: int, steps: int, gap: int = DEFAULT_GAP_STEPS,
+                 reachable: Optional[Callable[[str], float]] = None):
         self.start, self.steps, self.gap = int(start), int(steps), int(gap)
         self.params, self.thresholds, self.capacities, self.reserve = params, thresholds, capacities, float(reserve)
+        # audit 2026-12-05 (D-4): highest SOC the vehicle can reach now (degraded / nominal capacity); None = 1.0
+        self.reachable = reachable
         end = self.start + self.steps
         # sessions of the window only (a stay that began before the episode waits from the episode start)
         self.sessions = sorted((s for s in sessions if s.departure > self.start and s.arrival < end),
@@ -106,6 +111,14 @@ class QueueCore:
         self._next = 0
 
     # ---- decisions ----------------------------------------------------------------------------------------
+    def required_soc(self, vehicle: str) -> float:
+        """D-V6-90: the required SOC (1.0), capped by the SOC the degraded battery can reach (audit 2026-12-05, D-4:
+        Battery.charge stops at degraded_capacity, so a worn battery never met 1.0 - FULL_TOLERANCE, held its socket
+        to the departure and counted a false shortfall)."""
+        if self.reachable is None:
+            return REQUIRED_SOC
+        return min(REQUIRED_SOC, float(self.reachable(vehicle)))
+
     def _admit(self, c: int, soc_last: Callable[[str], float]) -> None:
         """Arrivals up to episode step ``c``: the online plug decision (D-V6-84) and the FIFO queue."""
         limit = self.start + c
@@ -167,7 +180,7 @@ class QueueCore:
         capacity = float(self.capacities.get(s.vehicle, 0.0)) or 1.0
         s.status, s.disconnect, s.soc_out = 'served', t, float(soc)
         s.released_early = self.start + t < s.departure
-        deficit = REQUIRED_SOC - float(soc)
+        deficit = self.required_soc(s.vehicle) - float(soc)
         s.shortfall_kwh = deficit*capacity if deficit > FULL_TOLERANCE else 0.0
         socket.connected = None
         socket.free_at = t + self.gap
@@ -176,8 +189,8 @@ class QueueCore:
 
     def begin(self, soc_last: Callable[[str], float]) -> None:
         """Episode step 0: connections at the first step (no incoming row before it), then the look-ahead to 1."""
-        self._admit(0, soc_last)
         self._drop(0)
+        self._admit(0, soc_last)
         self._assign(0, direct=True)
         self._lookahead(0, soc_last)
 
@@ -200,8 +213,10 @@ class QueueCore:
 
     def _lookahead(self, t: int, soc_last) -> None:
         if t + 1 < self.steps:
-            self._admit(t + 1, soc_last)
+            # audit 2026-12-05 (M-2): drop first, so the trip of a stay that leaves unserved at t + 1 joins the
+            # pending trip before the same vehicle's arrival at t + 1 is admitted (it went to the arrival after)
             self._drop(t + 1)
+            self._admit(t + 1, soc_last)
             self._assign(t + 1, direct=False)
 
     # ---- observation (D-V6-91) and records (D-V6-92) ------------------------------------------------------
@@ -247,6 +262,33 @@ def _charger_kind(schema_building: Mapping, charger, vehicle_defs: Mapping) -> s
     return str(kind)
 
 
+def _bidirectional(schema_building: Mapping, charger) -> bool:
+    """Audit 2026-12-05 (D-2): a socket is bidirectional only when the schema declares a positive
+    ``attributes.max_discharging_power`` for it. CityLearn's Charger setter turns a missing value into 50 kW (upstream
+    default, kept unchanged), which made every undeclared socket count as bidirectional in the utilization KPIs."""
+    declared = ((schema_building.get('chargers') or {}).get(charger.charger_id) or {}).get('attributes') or {}
+    value = declared.get('max_discharging_power')
+    return value is not None and float(value) > 0.0
+
+
+def _check_arrivals(building: str, table, rows: List[QueueSession], kinds: set, known: set,
+                    defs: Mapping) -> None:
+    """Audit 2026-12-05 (M-3): the arrivals table must match the schema, or its sessions are silently lost (a class
+    without sockets waits until departure; an unknown vehicle keeps SOC 1.0) or misassigned (a class that is not the
+    vehicle's own)."""
+    for kind in sorted({s.kind for s in rows} - kinds):
+        raise ValueError(f'{building} ({table}): sessions of class {kind!r} but no socket of that class in the '
+                         f'building (SPEC-016 D-V6-90)')
+    for vehicle in sorted({s.vehicle for s in rows} - known):
+        raise ValueError(f'{building} ({table}): {vehicle!r} is not an electric vehicle of the schema '
+                         f'(electric_vehicles_def, SPEC-016 D-V6-90)')
+    for s in rows:
+        own = (defs.get(s.vehicle) or {}).get('vehicle_class')
+        if own is not None and str(own) != s.kind:
+            raise ValueError(f'{building} ({table}): {s.vehicle!r} arrives as {s.kind!r} but its vehicle_class is '
+                             f'{own!r} (SPEC-016 D-V6-90)')
+
+
 class OnlineEvQueue:
     """Adapter between :class:`QueueCore` and the environment: reads the arrivals tables once, rebuilds the core at
     every reset and writes the socket rows of the episode window in place (D-V6-90, D-V6-93 window)."""
@@ -265,15 +307,19 @@ class OnlineEvQueue:
         self.arrivals: List[QueueSession] = []
         self.vehicles: Dict[str, set] = {}
         self.chargers: List[Tuple[object, object, str, bool]] = []      # (building, charger, class, bidirectional)
+        known = {ev.name for ev in getattr(env, 'electric_vehicles', None) or []}
         for building in env.buildings:
             declared = (schema.get('buildings') or {}).get(building.name) or {}
             table = declared.get('electric_vehicle_arrivals')
             rows = read_arrivals(os.path.join(root, table), building.name) if table else []
             self.arrivals += rows
             self.vehicles[building.name] = {s.vehicle for s in rows}
+            kinds = set()
             for charger in building.electric_vehicle_chargers or []:
                 kind = _charger_kind(declared, charger, defs)
-                self.chargers.append((building, charger, kind, float(charger.max_discharging_power or 0.0) > 0.0))
+                kinds.add(kind)
+                self.chargers.append((building, charger, kind, _bidirectional(declared, charger)))
+            _check_arrivals(building.name, table, rows, kinds, known, defs)
             building._online_ev_queue = self       # read by building_ops._next_trip_kwh (D-V6-90)
         self.core: Optional[QueueCore] = None
 
@@ -298,8 +344,17 @@ class OnlineEvQueue:
         sockets = [Socket(b.name, kind, i, bidirectional) for i, (b, _, kind, bidirectional) in enumerate(self.chargers)]
         for _, charger, _, _ in self.chargers:
             _clear(charger.charger_simulation, steps)
+        batteries = {ev.name: ev.battery for ev in env.electric_vehicles}
+
+        def reachable(vehicle: str) -> float:     # audit 2026-12-05 (D-4): degraded / nominal capacity, now
+            battery = batteries.get(vehicle)
+            capacity = float(getattr(battery, 'capacity', 0.0) or 0.0)
+            degraded = getattr(battery, 'degraded_capacity', None)
+            return 1.0 if degraded is None or capacity <= 0.0 else float(degraded)/capacity
+
         self.core = QueueCore(sessions, sockets, params=self.params, thresholds=self.thresholds,
-                              capacities=capacities, reserve=self.reserve, start=start, steps=steps, gap=self.gap)
+                              capacities=capacities, reserve=self.reserve, start=start, steps=steps, gap=self.gap,
+                              reachable=reachable)
         self.core.begin(self._soc_last(env, 0))
         self._write(0)
 
@@ -313,7 +368,7 @@ class OnlineEvQueue:
         def may_release(socket: Socket) -> bool:
             # D-V6-90/D-V6-96: full and the agent did not discharge at the last step (action >= 0)
             s = socket.connected
-            if soc_last(s.vehicle) < REQUIRED_SOC - FULL_TOLERANCE:
+            if soc_last(s.vehicle) < self.core.required_soc(s.vehicle) - FULL_TOLERANCE:
                 return False
             commanded = chargers[socket.index].past_charging_action_values_kwh
             return float(commanded[t - 1]) >= 0.0 if 0 <= t - 1 < len(commanded) else True
@@ -396,7 +451,10 @@ def service_metrics(core: QueueCore, t_final: int, *, hours: float = 1.0,
     ``t_final`` are censored); wait: mean hours from arrival (or episode start) to connection of the served;
     energy not delivered: energy to full asked by the unserved plus the shortfall of the released below the required
     SOC; utilization: connected socket-steps / (sockets x (t_final + 1)), optionally only uni- or bidirectional ones.
+    ``t_final`` is capped at the last row of the window (steps - 1): CityLearn ends an episode with time_step = steps,
+    which counted one socket-step more than the window has (audit 2026-12-05, M-1).
     """
+    t_final = min(int(t_final), core.steps - 1)
     limit = core.start + t_final
     sessions = [s for s in core.sessions if (building is None or s.building == building)
                 and (kind is None or s.kind == kind) and s.arrival <= limit

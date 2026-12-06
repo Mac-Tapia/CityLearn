@@ -2,6 +2,8 @@
 #   D-V6-50: cost axis in thirds with the bill demand charge
 #   D-M3-25: terms and axes normalized by their magnitude in the uncontrolled run (set_baseline_series)
 #   D-V6-75: the demand charge spread through a pending debt (cap c x p_ref per step, the rest at the last step)
+#   D-V6-97: carbon_ev_direct, the direct CO2 the EVs avoid, half of the CO2 axis (profile thesis_indicators_v9):
+#            tailpipe CO2 of the replaced combustion vehicle over the km of the trips the EV batteries served
 """CityLearn v3 MADRL thesis reward (moved from citylearn.reward_function, 2026-11-01).
 
 Canonical dotted path: ``citylearn.v3.reward.CityLearnV3MADRLRewardFunction``.
@@ -9,8 +11,10 @@ Canonical dotted path: ``citylearn.v3.reward.CityLearnV3MADRLRewardFunction``.
 older dotted paths and checkpoints keep resolving. Base CityLearn rewards
 (MARL, SolarPenaltyReward, ...) stay in ``citylearn.reward_function``.
 
-Current profile: thesis_indicators_v8 (SPEC-015 D-M3-25, 2026-12-03), shared by
-the 3 MADRL of factura_v21 (HAPPO, MATD3, MAAC) and by the generic MADRL
+Current profile: thesis_indicators_v9 (SPEC-016 D-V6-97, 2026-12-05: the v8 profile of SPEC-015 D-M3-25 with
+the CO2 axis split into an indirect half, the grid terms carbon_net and carbon_ci_import, and a direct half,
+carbon_ev_direct: the tailpipe CO2 of the combustion vehicle each EV replaces, over the km of the trips its battery
+served, owner 2026-12-05), shared by the 3 MADRL (HAPPO, MATD3, MAAC) and by the generic MADRL
 profile that any other backend registered in the v3 layer receives. One
 dense term per thesis indicator, grouped in three axes (flexibility, CO2, cost)
 with subweights in thirds. Every term and every axis is divided by its mean
@@ -179,8 +183,8 @@ def scenario_catalog_axis_weights(scenario: str, catalog_path=None):
 #   divided by its mean magnitude in the uncontrolled run of the loaded split (set_baseline_series), so without
 #   control every weighted axis contributes exactly its E1/E2/E3 weight. Current profile of factura_v21.
 # v9 — thesis_indicators_v9 (owner 2026-12-05, SPEC-016 D-V6-97, order 'añadelo'): the v8 profile plus the direct
-#   CO2 the EVs avoid (tailpipe CO2 of the combustion vehicle of each class over the km their net delivered energy
-#   drives) as the direct half of the CO2 axis (the grid terms are the indirect half; the E1/E2/E3 axis weights do
+#   CO2 the EVs avoid (tailpipe CO2 of the combustion vehicle of each class over the km of the trips the EV batteries
+#   served, owner 2026-12-05: «el CO2 directo es por cambio de VE de combustión interna») as the direct half of the CO2 axis (the grid terms are the indirect half; the E1/E2/E3 axis weights do
 #   not change), normalized by its own uncontrolled magnitude like the others.
 #   Without the class factors in the schema the term is not applicable and the axis keeps the v8 halves.
 CITYLEARN_V3_REWARD_PROFILE_VERSION = "thesis_indicators_v9"   # D-V6-97: CO2 axis = indirect (grid) + direct (EV)
@@ -195,7 +199,7 @@ CITYLEARN_V3_REWARD_TERMS = {
     "carbon_net": ("carbon", "carbon_emissions_total", "tesis D-VD.2 Dim1 (~568); cap2 §2.2.8 xi*max(0,P)-xi_disp*max(0,-P), xi_disp = xi (export displaces thermal generation, D-V6-67)", "defined"),
     "carbon_delta": ("carbon", "carbon_emissions_delta", "tesis D-VD.2 Dim2 (~573); per step (P - P_baseline)*xi, baseline = CityLearn WITHOUT_STORAGE_BUT_WITH_PV", "defined"),
     "carbon_ci_import": ("carbon", "ci_weighted_consumption", "tesis D-VD.2 Dim3 (~578): CI-weighted consumption, import weighted by hourly CI, max(0,P)*xi", "defined"),
-    "carbon_ev_direct": ("carbon", "ev_co2_avoided_direct", "SPEC-016 D-V6-97 (owner 2026-12-05): minus the tailpipe CO2 the EVs avoid in the step, sum over chargers of the battery-side net energy (charge x eff - discharge / eff) / kwh_per_km x tailpipe_co2_kg_per_km of the class (schema electric_vehicle_classes, ev_v6.yaml)", "defined"),
+    "carbon_ev_direct": ("carbon", "ev_co2_avoided_direct", "SPEC-016 D-V6-97 (owner 2026-12-05, 'el CO2 directo es por cambio de VE de combustion interna'): minus the tailpipe CO2 the EVs avoid in the step, sum over vehicle classes of the trip energy the batteries served (internal/runtime.py _endogenous_trip, above the 1 - DoD floor) / kwh_per_km x tailpipe_co2_kg_per_km of the class (schema electric_vehicle_classes, ev_v6.yaml); unserved trips, V2G cycles, losses and the final SOC do not count", "defined"),
     "cost_net": ("cost", "electricity_cost_total", "tesis D-VD.3 Dim1 (~583); cap2 §2.2.8 p_imp*max(0,P)-p_exp*max(0,-P), p_exp = electricity_export_pricing (D-V6-69; = p_imp only without export_tariff)", "defined"),
     "cost_delta": ("cost", "electricity_cost_delta", "tesis D-VD.3 Dim2 (~588); per step (P - P_baseline)*price", "defined"),
     "cost_peak_billing": ("cost", "peak_billing", "tesis D-VD.3 Dim3 (~593, 974); SPEC-016 D-V6-8 / D04: in a block hour p_pot*max(0, P - month peak so far in 18:00-23:00), p_pot from bill_tariff_<b>.csv (Osinergmin, D02); monthly sum = p_pot*block peak; 15-min window = 1 hourly step", "defined"),
@@ -495,6 +499,9 @@ class CityLearnV3MADRLRewardFunction(Electric_Vehicles_Reward_Function):
         largest = max([float(np.max(np.abs(v))) for v in flex_norm.values()]
                       + [float(np.max(np.abs(v))) for row in building_norms for k, v in row.items()
                          if k != "bill" and v is not None])
+        # Declared (audit 2026-12-05, M-4, not changed in code; to be measured in the pilot): term_bound is one global
+        # bound, so the direct term carbon_ev_direct (D-V6-97) enters ``largest`` and can raise the bound of every
+        # term; a building whose uncontrolled EV charging is very uneven over the split widens the bound for all.
         bound = max(float(self.profile.get("term_bound", 4.0)), 2.0 * largest, eps)
         flex_w = dict(self.profile.get("flex_subweights") or {})
         flex0 = -sum(float(flex_w.get(k, 0.0)) * np.clip(v, -bound, bound) for k, v in flex_norm.items())
@@ -515,6 +522,10 @@ class CityLearnV3MADRLRewardFunction(Electric_Vehicles_Reward_Function):
         # (mean |net x carbon| and mean |net x price|), so the team_mean reward follows the district KPIs. The
         # per-building references still set the scale: without control the mean magnitude of each weighted axis
         # is sum_i share_i x 1 = its E1/E2/E3 weight.
+        # Declared (audit 2026-12-05, M-8, not changed in code; to be measured in the pilot): the district weight of
+        # the CO2 axis is each building's share of the uncontrolled GRID CO2 (carbon_refs, mean |net x carbon|), the
+        # indirect half only; the direct half (carbon_ev_direct) does not enter that share, so a building with many
+        # EVs and little grid CO2 gets a small weight on its direct term too.
         n = len(nets)
         carbon_total, cost_total = float(np.sum(carbon_refs)), float(np.sum(cost_refs))
         self._baseline_refs = {
@@ -566,12 +577,12 @@ class CityLearnV3MADRLRewardFunction(Electric_Vehicles_Reward_Function):
         self._buildings = list(buildings)
 
     @staticmethod
-    def ev_direct_factors(schema: Mapping[str, Any], buildings: Sequence[Any]) -> List[Mapping[str, Tuple[float, float]]]:
-        """SPEC-016 D-V6-97: per building, charger id -> (kg CO2 avoided per battery kWh, charger efficiency).
+    def ev_direct_factors(schema: Mapping[str, Any], buildings: Sequence[Any]) -> List[Mapping[str, float]]:
+        """SPEC-016 D-V6-97 (owner 2026-12-05): per building, vehicle class -> kg CO2 avoided per kWh of trip served.
 
-        kg/kWh = tailpipe_co2_kg_per_km / kwh_per_km of the charger's vehicle class (schema
-        ``electric_vehicle_classes`` and ``buildings.<name>.chargers.<id>.hardware.vehicle_class``). A charger without a
-        declared class or factors is left out; a building without any has an empty mapping (term not applicable)."""
+        kg/kWh = tailpipe_co2_kg_per_km / kwh_per_km of the class (schema ``electric_vehicle_classes``), for the
+        classes of the building's sockets (``buildings.<name>.chargers.<id>.hardware.vehicle_class``). A building
+        without any socket of a class with factors has an empty mapping (term not applicable)."""
         classes = (schema or {}).get("electric_vehicle_classes") or {}
         per_kwh = {}
         for kind, row in classes.items():
@@ -584,33 +595,46 @@ class CityLearnV3MADRLRewardFunction(Electric_Vehicles_Reward_Function):
             for charger in getattr(building, "electric_vehicle_chargers", None) or []:
                 kind = ((declared.get(charger.charger_id) or {}).get("hardware") or {}).get("vehicle_class")
                 if kind in per_kwh:
-                    factors[charger.charger_id] = (per_kwh[kind], max(float(charger.efficiency or 1.0), ZERO_DIVISION_PLACEHOLDER))
+                    factors[kind] = per_kwh[kind]
             out.append(factors)
         return out
 
-    def attach_ev_direct_factors(self, factors: Sequence[Mapping[str, Tuple[float, float]]]) -> None:
+    @staticmethod
+    def ev_direct_series(factors: Mapping[str, float], served_by_class: Mapping[Any, Any]) -> Optional[np.ndarray]:
+        """D-V6-97: kg CO2 avoided per step = sum over classes of served trip kWh x kg/kWh of the class (None when no
+        class of ``factors`` has a series). The same formula for the environment, the KPI and the reference."""
+        series = None
+        for kind, kg_per_kwh in (factors or {}).items():
+            kwh = (served_by_class or {}).get(kind)
+            if kwh is None:
+                continue
+            part = np.asarray(kwh, dtype=float) * float(kg_per_kwh)
+            series = part if series is None else series[:part.size] + part[:series.size]
+        return series
+
+    def attach_ev_direct_factors(self, factors: Sequence[Mapping[str, float]]) -> None:
         """D-V6-97: the factors of :meth:`ev_direct_factors`, one mapping per building (empty: not applicable)."""
         self._ev_direct = [dict(f or {}) for f in factors]
 
     def _ev_direct_kg(self, index: int) -> Optional[float]:
-        """D-V6-97: tailpipe CO2 avoided by the EVs of building ``index`` in the current step (kg; negative when V2G
-        returns more battery energy than it took). None when the term is not applicable to the building."""
+        """D-V6-97 (owner 2026-12-05, «el CO2 directo es por cambio de VE de combustión interna»): tailpipe CO2 the
+        combustion vehicles replaced by the EVs of building ``index`` would emit over the km of the trips the EV
+        batteries served in the current step (served trip kWh of each class, internal/runtime.py
+        _record_served_trip, / kwh_per_km x tailpipe_co2_kg_per_km); kg >= 0. Unserved trip energy (not driven
+        electrically), charging without a later trip, V2G cycles, losses and the final SOC do not count. None when
+        the term is not applicable to the building."""
         factors = (getattr(self, "_ev_direct", None) or [])
         buildings = getattr(self, "_buildings", None)
         if index >= len(factors) or not factors[index] or not buildings or index >= len(buildings):
             return None
         building = buildings[index]
         t = int(building.time_step)
+        served = getattr(building, "_ev_served_trip_kwh_by_class", None) or {}
         avoided = 0.0
-        for charger in getattr(building, "electric_vehicle_chargers", None) or []:
-            row = factors[index].get(charger.charger_id)
-            if row is None:
-                continue
-            kg_per_kwh, efficiency = row
-            series = charger.electricity_consumption
-            grid = float(series[t]) if t < len(series) else 0.0
-            battery = grid * efficiency if grid >= 0.0 else grid / efficiency
-            avoided += battery * kg_per_kwh
+        for kind, kg_per_kwh in factors[index].items():
+            series = served.get(kind)
+            if series is not None and 0 <= t < len(series):
+                avoided += float(series[t]) * float(kg_per_kwh)
         return avoided
 
     def _baseline_net(self, index: int, observation: Mapping[str, Any], net_value: float) -> float:
