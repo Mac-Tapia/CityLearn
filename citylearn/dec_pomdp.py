@@ -190,6 +190,20 @@ class CityLearnDecPOMDPEnv(ParallelEnv):
                 agent: self._with_debt_space(i, space)
                 for i, (agent, space) in enumerate(self._observation_spaces.items())
             }
+        # SPEC-016 D-V6-125 (owner 2026-12-06): the pending direct CO2 credit of the reward, over c x d_ref_i, is a
+        # local observation of every agent (after the debt) when the direct term applies to some building, so the
+        # spread carbon_ev_direct stays Markovian. Its space is [0, direct_credit_bound], frozen from train with the
+        # reward references (D-V6-101); 0 for a building without the term.
+        refs = getattr(reward_function, "_baseline_refs", None) or {}
+        self._credit = hasattr(reward_function, "direct_credit_state") and any(
+            v is not None for v in (refs.get("carbon_ev_direct_term") or []))
+        self._credit_high: List[float] = []
+        if self._credit:
+            self._credit_high = [float(reward_function.direct_credit_bound(i)) for i in range(len(self.possible_agents))]
+            self._observation_spaces = {
+                agent: self._with_credit_space(i, space)
+                for i, (agent, space) in enumerate(self._observation_spaces.items())
+            }
         # SPEC-016 D-V6-112 (audit 2026-12-05, M1): the v3 reward settles the pending demand charge at the episode's
         # last step (episode_final_step, D-V6-75), so every agent observes the remaining fraction of the episode, last
         # in its vector: 'a notion of the remaining time should be included as part of the agent's input to avoid
@@ -456,6 +470,8 @@ class CityLearnDecPOMDPEnv(ParallelEnv):
         if getattr(self, "_bill", None) is not None:
             from citylearn.v3.bill import FIELDS
             names = names + list(FIELDS) + [self.DEBT_FIELD]
+        if getattr(self, "_credit", False):
+            names = names + [self.CREDIT_FIELD]
         if getattr(self, "_time_limit", False):
             names = names + [self.TIME_FIELD]
         return names
@@ -499,6 +515,27 @@ class CityLearnDecPOMDPEnv(ParallelEnv):
             return max(value, 0.0) / high
         return min(max(value, 0.0), high)        # declared bound; peak_debt_bound documents when it holds
 
+    # SPEC-016 D-V6-125: name of the pending direct CO2 credit observation (credit / (c x d_ref_i)).
+    CREDIT_FIELD = "ev_direct_co2_credit"
+
+    def _with_credit_space(self, index: int, space: spaces.Box) -> spaces.Box:
+        high = 1.0 if self._bill_normalized else self._credit_high[index]
+        return spaces.Box(
+            low=np.concatenate([np.asarray(space.low, dtype=np.float32), np.zeros(1, dtype=np.float32)]),
+            high=np.concatenate([np.asarray(space.high, dtype=np.float32), np.asarray([high], dtype=np.float32)]),
+            dtype=np.float32,
+        )
+
+    def _credit_observation(self, index: int) -> float:
+        reward_function = getattr(getattr(self.env, "unwrapped", self.env), "reward_function", None)
+        state = reward_function.direct_credit_state() if hasattr(reward_function, "direct_credit_state") else []
+        value = float(state[index]) if index < len(state) else 0.0
+        highs = getattr(self, "_credit_high", None) or []
+        high = highs[index] if index < len(highs) else 1.0
+        if self._bill_normalized:
+            return max(value, 0.0) / high          # an excess is clipped and recorded by _clip_and_record (D-V6-100)
+        return min(max(value, 0.0), high)
+
     def _with_bill_space(self, index: int, space: spaces.Box) -> spaces.Box:
         high = self._bill.bounds(index, self._bill_normalized)
         return spaces.Box(
@@ -532,6 +569,13 @@ class CityLearnDecPOMDPEnv(ParallelEnv):
                     value,
                     np.asarray(bill.observe(self._agent_index[agent], t, self._bill_normalized), dtype=np.float32),
                     np.asarray([self._debt_observation(self._agent_index[agent])], dtype=np.float32),
+                ]).astype(np.float32)
+                for agent, value in out.items()
+            }
+        if getattr(self, "_credit", False):
+            out = {
+                agent: np.concatenate([
+                    value, np.asarray([self._credit_observation(self._agent_index[agent])], dtype=np.float32),
                 ]).astype(np.float32)
                 for agent, value in out.items()
             }

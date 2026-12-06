@@ -64,9 +64,10 @@ def test_every_agent_observes_the_connection_point_before_the_bill_fields():
         observations, _ = env.reset()
         for agent in env.possible_agents:
             names = env.observation_names(agent)
-            # D-V6-112: the remaining fraction of the episode follows the debt
-            n = len(env.GRID_FIELDS) + len(FIELDS) + 2
-            assert names[-n:] == list(env.GRID_FIELDS) + list(FIELDS) + [env.DEBT_FIELD, env.TIME_FIELD]
+            # D-V6-125: the pending direct CO2 credit follows the debt; D-V6-112: the remaining fraction is last
+            n = len(env.GRID_FIELDS) + len(FIELDS) + 3
+            assert names[-n:] == list(env.GRID_FIELDS) + list(FIELDS) + [env.DEBT_FIELD, env.CREDIT_FIELD,
+                                                                           env.TIME_FIELD]
             assert env.observation_space(agent).shape[0] == len(names) == observations[agent].shape[0]
             space = env.observation_space(agent)
             grid = slice(len(names) - n, len(names) - n + len(env.GRID_FIELDS))

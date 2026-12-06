@@ -1,8 +1,8 @@
 """WP-ENV, owner's decisions of 2026-12-04: envelope bounds with sources (D-V6-65), export price (D-V6-69) and the
 unmanaged EV charging of the uncontrolled reference (D-V6-70).
 
-Integration tests load one building of the parent's iquitos_v6 dataset (trial15 when accepted, else trial14) and are
-skipped when it is not in the checkout.
+Integration tests load one building of the parent's current dataset, iquitos_v6_trial27, and are skipped when it
+is not in the checkout or not verified.
 """
 from __future__ import annotations
 
@@ -91,20 +91,9 @@ def test_the_bounds_gate_accepts_physical_limits_and_declared_buildings_only(tmp
     assert bf.thermal_bounds_gate(calibration, tmp_path, declared) is True
 
 
-# --- D-V6-69: export paid the generation component, never the purchase price ---------------------------------
-def test_the_export_price_is_the_osinergmin_busbar_price_in_force_converted_with_the_dataset_fx():
-    import build_fresh_campaign_dataset as bf
-    index = pd.DatetimeIndex(['2023-06-01 12:00', '2025-04-30 23:00', '2025-05-01 00:00', '2026-04-30 23:00',
-                              '2026-05-01 00:00'])
-    price, audit = bf.export_price_usd_kwh(index, FX)
-    assert price[0] == pytest.approx(0.3335 / FX[(2023, 6)])  # no resolution obtained for 2023: 2026 value, declared
-    assert price[1] == pytest.approx(0.3335 / FX[(2025, 4)])
-    assert price[2] == pytest.approx(0.3071 / FX[(2025, 5)])        # Res. 048-2025-OS/CD, May 2025 - April 2026
-    assert price[3] == pytest.approx(0.3071 / FX[(2026, 4)])
-    assert price[4] == pytest.approx(0.3335 / FX[(2026, 5)])        # Res. 070-2026-OS/CD, May 2026 - April 2027
-    assert audit['column'] == 'electricity_export_pricing' and audit['fallback']['hours'] == 2
-    frame = bf.pricing_frame(np.full(5, 0.2), price)
-    assert list(frame['electricity_export_pricing']) == pytest.approx(list(price))
+# --- D-V6-69 (generation component, 0.3335 S/kWh) was superseded on 2026-12-06 by D-V6-121: the export price is the
+# effective busbar price of the monthly Osinergmin sheet in force, capped at the purchase price of the hour. Its
+# tests are in the parent's tests/fresh_training/test_export_busbar_price.py.
 
 
 def test_one_exported_kwh_is_paid_the_export_price_and_imports_the_purchase_price():
@@ -156,7 +145,7 @@ def test_a_scenario_export_ratio_needs_its_source_and_never_replaces_a_series():
     env = _one_building_env(steps=24)
     env.reset()
     b = env.buildings[0]
-    # Independent of the accepted dataset: trial15 declares an export price series (D-V6-69) and trial14 does not.
+    # Independent of the dataset: trial15 and later declare an export price series (D-V6-69), older ones did not.
     # A declared series is first shown to survive the scenario ratio, then removed from this in-memory building so
     # the ratio path is tested on a building without a series.
     declared = getattr(b, '_export_pricing_full', None)
@@ -186,19 +175,22 @@ def test_a_scenario_export_ratio_needs_its_source_and_never_replaces_a_series():
 
 # --- D-V6-70: unmanaged EV charging in the uncontrolled reference -----------------------------------------------
 def test_unmanaged_ev_charging_delivers_the_servable_trip_energy_and_is_in_the_references():
-    from citylearn.v3.baseline import uncontrolled_ev_charging, uncontrolled_net_series
+    from citylearn.v3.baseline import uncontrolled_ev_charging, uncontrolled_net_series, uncontrolled_online_ev_charging
     env = _one_building_env(building='Building_3', steps=24 * 14)
     env.reset()
     b = env.buildings[0]
-    result = uncontrolled_ev_charging(env.buildings, env.electric_vehicles)
+    # D-V6-90: a schema with the online queue builds its reference with its own queue (the charger files carry no
+    # vehicle ids); recomputed here independently of the cached series.
+    result = (uncontrolled_online_ev_charging(env) if getattr(env, '_online_ev_queue', None) is not None
+              else uncontrolled_ev_charging(env.buildings, env.electric_vehicles))
     row = result[b.name]
     fleet = result['_fleet']
     served = float(row['served_trip_kwh'].sum())
     delivered = float(row['delivered_kwh'].sum())
     change = sum((v['final_soc'] - v['initial_soc']) * v['capacity_kwh'] for v in fleet.values())
     # D-V6-70 finding (2026-12-04): the reference recharges the standby loss of every connected hour, as the
-    # simulation does (trial14 carries CityLearn's random 0.0071/h); before, the balance left it out. In these 14 days
-    # of Building_3: delivered 3153.33 = served 2058.62 + standby 1096.33 + stored change -1.62 kWh.
+    # simulation does; before, the balance left it out. Measured on the retired trial14 (CityLearn's random
+    # 0.0071/h), 14 days of Building_3: delivered 3153.33 = served 2058.62 + standby 1096.33 + stored change -1.62 kWh.
     standby = float(row['standby_loss_kwh'].sum())
     # energy balance of the fleet: what the chargers put in = servable trip energy + standby loss + stored change
     assert served > 0.0 and delivered == pytest.approx(served + standby + change, rel=1e-6, abs=1e-6)

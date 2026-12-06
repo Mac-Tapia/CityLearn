@@ -231,7 +231,7 @@ def test_d_v6_112_every_agent_observes_the_remaining_fraction_of_the_episode(nor
         for agent in env.possible_agents:
             names = env.observation_names(agent)
             assert names[-1] == env.TIME_FIELD == 'episode_remaining_fraction'
-            assert names[-2] == env.DEBT_FIELD
+            assert names[-3:-1] == [env.DEBT_FIELD, env.CREDIT_FIELD]          # D-V6-125: the credit after the debt
             space = env.observation_space(agent)
             assert (space.low[-1], space.high[-1]) == (0.0, 1.0)
             assert observations[agent][-1] == pytest.approx(1.0)

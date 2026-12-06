@@ -15,17 +15,17 @@ import pandas as pd
 import pytest
 
 ROOT = Path(__file__).resolve().parents[2]
-TRIAL15 = ROOT / 'data/campaigns/iquitos_v6_trial15/dataset'
+DATASET = ROOT / 'data/campaigns/iquitos_v6_trial27/dataset'
 
 
 def _schema(building='Building_2', steps=48):
-    accepted = TRIAL15.parent / 'dataset_acceptance.json'
-    if not (TRIAL15 / 'schema.json').exists() or not accepted.exists():
-        pytest.skip('iquitos_v6_trial15 not in this checkout')
+    accepted = DATASET.parent / 'dataset_acceptance.json'
+    if not (DATASET / 'schema.json').exists() or not accepted.exists():
+        pytest.skip('iquitos_v6_trial27 not in this checkout')
     if not json.loads(accepted.read_text(encoding='utf-8')).get('dataset_verified'):
-        pytest.skip('iquitos_v6_trial15 is not verified')
-    schema = json.loads((TRIAL15 / 'schema.json').read_text(encoding='utf-8'))
-    schema['root_directory'] = str(TRIAL15)
+        pytest.skip('iquitos_v6_trial27 is not verified')
+    schema = json.loads((DATASET / 'schema.json').read_text(encoding='utf-8'))
+    schema['root_directory'] = str(DATASET)
     for name, entry in schema['buildings'].items():
         entry['include'] = name == building
     schema['simulation_start_time_step'] = 0
@@ -34,7 +34,7 @@ def _schema(building='Building_2', steps=48):
     return schema
 
 
-def test_trial15_declares_the_export_tariff_as_a_series_and_loads_it():
+def test_the_current_dataset_declares_the_export_tariff_as_a_series_and_loads_it():
     from citylearn.citylearn import CityLearnEnv
     from citylearn.v3 import export_tariff
 
@@ -49,7 +49,7 @@ def test_a_declared_series_without_its_column_is_refused(tmp_path):
 
     schema = _schema()
     entry = schema['buildings']['Building_2']
-    pricing = pd.read_csv(TRIAL15 / entry['pricing'])
+    pricing = pd.read_csv(DATASET / entry['pricing'])
     assert 'electricity_export_pricing' in pricing.columns
     stripped = tmp_path / 'pricing_without_export.csv'
     pricing.drop(columns=['electricity_export_pricing']).to_csv(stripped, index=False)

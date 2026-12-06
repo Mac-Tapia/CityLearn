@@ -1,6 +1,6 @@
 """Common action grid of the MADRL backends in the CityLearn v3 layer (SPEC-015 D-M3-7, D-M3-9 and D-M3-10; one head per equipment, P-M3-2).
 
-The current campaign (factura_v21) trains the 3 MADRL HAPPO, MATD3 and MAAC; any backend registered in the v3 layer
+The current campaign (factura_v24, declared in the parent configs/experiments/iquitos.yaml) trains the 3 MADRL HAPPO, MATD3 and MAAC; any backend registered in the v3 layer
 can use the same grid.
 
 Every equipment action (BESS, each charger socket, the air conditioning) takes one of ``LEVELS`` values over its

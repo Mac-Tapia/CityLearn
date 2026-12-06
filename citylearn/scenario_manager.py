@@ -450,7 +450,7 @@ class ExperimentalDesign:
     - 12 random seeds
     - Total: 3 × 3 × 12 = 108 experiments
 
-    This is not the current thesis design. The factura_v21 campaign (parent repository
+    This is not the current thesis design. The current campaign, factura_v24 (parent repository
     configs/experiments/iquitos.yaml) trains the 3 MADRL (HAPPO, MATD3, MAAC) and its stages, treatments and seeds come from that configuration
     and the parent campaign CLI, not from this class.
     """

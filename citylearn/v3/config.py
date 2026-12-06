@@ -6,7 +6,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, Optional, Tuple
 
-# Inherited library default (audit 2026-12-04), NOT the campaign seeds: factura_v21 reads them from the parent's
+# Inherited library default (audit 2026-12-04), NOT the campaign seeds: the current campaign (factura_v24) reads them from the parent's
 # configs/experiments/iquitos.yaml (development 901-903, confirmatory 1001-1012).
 N_SEEDS = 12
 SEEDS: Tuple[int, ...] = tuple(range(N_SEEDS))  # 0..11

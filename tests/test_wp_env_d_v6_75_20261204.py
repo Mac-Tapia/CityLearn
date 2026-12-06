@@ -5,8 +5,8 @@ Measured on iquitos_v6_trial15 E1, one year: the gross ``cost_peak_billing`` ter
 step emits min(debt, c x p_ref_i), the last step of the episode emits the rest, the debt over c x p_ref_i is a local
 observation, and the bill and KPIs keep settling the real month peak.
 
-Unit tests use synthetic series; the integration tests load iquitos_v6_trial15 (splits/train_2023) and are skipped
-when it is not in this checkout.
+Unit tests use synthetic series; the integration tests load the current dataset, iquitos_v6_trial27
+(splits/train_2023; trial15 is retired), and are skipped when it is not in this checkout.
 """
 from __future__ import annotations
 
@@ -17,8 +17,8 @@ import numpy as np
 import pytest
 
 ROOT = Path(__file__).resolve().parents[2]
-TRIAL15 = ROOT / 'data/campaigns/iquitos_v6_trial15'
-TRAIN = TRIAL15 / 'splits/train_2023/schema.json'
+DATASET = ROOT / 'data/campaigns/iquitos_v6_trial27'
+TRAIN = DATASET / 'splits/train_2023/schema.json'
 STEPS, BUILDINGS, RATE = 24 * 14, 3, 40.0
 
 
@@ -141,7 +141,7 @@ def test_e_without_control_each_axis_keeps_its_weight_with_the_spread_charge(sce
 # --- (c) the debt is a local observation and returns to 0 on reset -----------------------------------------------
 def _v3_env(steps=48, scenario='E1'):
     if not TRAIN.exists():
-        pytest.skip('iquitos_v6_trial15 splits not in this checkout')
+        pytest.skip('iquitos_v6_trial27 splits not in this checkout')
     from citylearn.v3.environment import make_citylearn_v3_env
     return make_citylearn_v3_env(schema_path=TRAIN, scenario=scenario, seed=0, episode_time_steps=steps)
 
@@ -162,11 +162,12 @@ def test_c_the_debt_is_observed_by_every_agent_and_returns_to_zero_on_reset():
         for agent in env.possible_agents:
             names = env.observation_names(agent)
             # local observation = CityLearn's (charger-aggregated) observation + the 4 bill fields (D-V6-98: the export
-            # price of the public grid) + the debt; D-V6-112 appends the remaining fraction of the episode last
-            assert names[-6:] == list(FIELDS) + [env.DEBT_FIELD, env.TIME_FIELD]
+            # price of the public grid) + the debt + the direct CO2 credit (D-V6-125); D-V6-112 appends the remaining
+            # fraction of the episode last
+            assert names[-7:] == list(FIELDS) + [env.DEBT_FIELD, env.CREDIT_FIELD, env.TIME_FIELD]
             assert env.observation_space(agent).shape[0] == len(names) == observations[agent].shape[0]
-            assert observations[agent][-2] == 0.0
-            assert env.observation_space(agent).low[-2] == 0.0 and env.observation_space(agent).high[-2] >= 1.0
+            assert observations[agent][-3] == 0.0
+            assert env.observation_space(agent).low[-3] == 0.0 and env.observation_space(agent).high[-3] >= 1.0
         # the CTDE state concatenates the local observations, so the critic of every backend sees the debt
         assert env.state().shape[0] == sum(observations[a].shape[0] for a in env.possible_agents) + 3
         seen = False
@@ -174,12 +175,12 @@ def test_c_the_debt_is_observed_by_every_agent_and_returns_to_zero_on_reset():
             observations, *_ = env.step({a: env.action_space(a).high for a in env.possible_agents})
             state = reward.peak_debt_state()
             for i, agent in enumerate(env.possible_agents):
-                assert observations[agent][-2] == pytest.approx(min(state[i], env._debt_high[i]), rel=1e-5)
+                assert observations[agent][-3] == pytest.approx(min(state[i], env._debt_high[i]), rel=1e-5)
             seen = seen or max(state) > 0.0
         assert seen
         observations, _ = env.reset()
         assert all(v == 0.0 for v in reward.peak_debt_state())
-        assert all(observations[a][-2] == 0.0 for a in env.possible_agents)
+        assert all(observations[a][-3] == 0.0 for a in env.possible_agents)
     finally:
         env.close()
 
@@ -213,13 +214,13 @@ def test_the_bill_keeps_the_gross_charge_while_the_reward_spreads_it():
         env.close()
 
 
-# --- (d) trial15 E1, one year: the term bound is a bound again -----------------------------------------------------
-def test_d_trial15_e1_one_year_largest_term_and_bound(capsys):
+# --- (d) E1, one year: the term bound is a bound again -----------------------------------------------------------
+def test_d_e1_one_year_largest_term_and_bound(capsys):
     env = _v3_env(steps=8760, scenario='E1')
     try:
         refs = _core(env).reward_function._baseline_refs
         with capsys.disabled():
-            print('\nD-V6-75 trial15 E1 train_2023:', json.dumps({
+            print('\nD-V6-75 trial27 E1 train_2023:', json.dumps({
                 'steps': refs['steps'], 'largest_uncontrolled_term': refs['largest_uncontrolled_term'],
                 'term_bound': refs['term_bound'], 'peak_billing_spread_c': refs['peak_billing_spread_c']}))
         assert refs['steps'] == 8760

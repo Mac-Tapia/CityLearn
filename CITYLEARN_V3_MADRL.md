@@ -116,7 +116,7 @@ D-18.21): five stages authorized, nothing trained yet, and
 (SPEC-016 D-V6-115) and uses:
 
 - Schema: the split schemas `<dataset_root>/splits/<split>/schema.json` of
-  `data/campaigns/iquitos_v6_trial27` (under construction, hash `263dde3d…`),
+  `data/campaigns/iquitos_v6_trial27` (built, hash `ea3ee5ef…`),
   loaded inside the parent's `recorded_tariff` context
 - Agents: 14 real Iquitos buildings `Building_0..13` (one code in the sources and the dataset, D-V6-118; SPEC-016
   D-V6-62). The number of agents is read from the
@@ -146,8 +146,8 @@ D-18.21): five stages authorized, nothing trained yet, and
 ## Iquitos Dataset Provenance
 
 The current thesis dataset is `data/campaigns/iquitos_v6_trial27` of the parent
-repository (the 14 buildings of the site, SPEC-016 D-V6-62; under construction
-on 2026-12-06), built by the parent's
+repository (the 14 buildings of the site, SPEC-016 D-V6-62; built on 2026-12-06),
+built by the parent's
 `tools/dataset/build_fresh_campaign_dataset.py`; its provenance is in that
 folder's `dataset_build_manifest.json` and `provenance.json`. The measured
 monthly bills of the 14 buildings are in `CityLearn/data/buildingcsv/`
@@ -268,7 +268,7 @@ python -B CityLearn\scripts\run_citylearn_v3_env_smoke.py `
 
 Both scripts require `--schema-path`: there is no default dataset (SPEC-016
 D-V6-117). `data/campaigns/iquitos_v6_trial27` is the dataset of
-`configs/experiments/iquitos.yaml` (under construction on 2026-12-06).
+`configs/experiments/iquitos.yaml` (built on 2026-12-06).
 
 The readiness check verifies:
 

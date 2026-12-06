@@ -1,7 +1,8 @@
 """WP-ENV (audit of 2026-12-04): one test per corrected finding of the CityLearn v3 environment layer.
 
-Unit tests use small stand-ins; the integration tests load one building of the parent's iquitos_v6_trial14 (or
-trial15 when it exists) for a few hundred steps and are skipped when the dataset is not in the checkout.
+Unit tests use small stand-ins; the integration tests load one building of the parent's current dataset,
+iquitos_v6_trial27 (trial14 and trial15, on which these findings were measured, are retired), for a few hundred
+steps and are skipped when the dataset is not in the checkout or not verified.
 """
 from __future__ import annotations
 
@@ -15,8 +16,7 @@ import yaml
 from gymnasium import spaces
 
 ROOT = Path(__file__).resolve().parents[2]
-TRIAL14 = ROOT / 'data/campaigns/iquitos_v6_trial14/dataset'
-TRIAL15 = ROOT / 'data/campaigns/iquitos_v6_trial15/dataset'
+DATASET = ROOT / 'data/campaigns/iquitos_v6_trial27/dataset'
 
 
 # --- finding 1: trip energy below the minimum SOC is unserved, not lost --------------------------------------
@@ -238,11 +238,12 @@ def test_v3_factory_requires_the_scenario():
 
 # --- integration on one building of the Iquitos dataset -------------------------------------------------------
 def _one_building_env(building='Building_2', steps=240, mode='physical'):
-    accepted = TRIAL15.parent / 'dataset_acceptance.json'   # a trial15 still being built is not used
-    dataset = TRIAL15 if accepted.exists() and json.loads(accepted.read_text(encoding='utf-8')).get(
-        'dataset_verified') else TRIAL14
-    if not (dataset / 'schema.json').exists():
-        pytest.skip('Iquitos dataset not in this checkout')
+    dataset = DATASET
+    accepted = dataset.parent / 'dataset_acceptance.json'   # a dataset still being built is not used
+    if not (dataset / 'schema.json').exists() or not accepted.exists():
+        pytest.skip('iquitos_v6_trial27 not in this checkout')
+    if not json.loads(accepted.read_text(encoding='utf-8')).get('dataset_verified'):
+        pytest.skip('iquitos_v6_trial27 is not verified')
     from citylearn.citylearn import CityLearnEnv
     schema = json.loads((dataset / 'schema.json').read_text(encoding='utf-8'))
     schema['root_directory'] = str(dataset)
@@ -261,7 +262,9 @@ def _actions(env, rule):
 
 
 def test_v2g_pickups_export_what_they_discharge_times_efficiency_and_motos_never_discharge():
-    env = _one_building_env()
+    # D-V6-90: a pickup of the online queue plugs in only below its plug-in SOC; in trial27 the first pickup
+    # connection of Building_2 is at hour 537, so the window covers 45 days.
+    env = _one_building_env(steps=24 * 45)
     env.reset()
     building = env.buildings[0]
     kinds = {c.charger_id: ('pickup' if c.max_discharging_power > 0 else 'g2v') for c in building.electric_vehicle_chargers}
@@ -279,7 +282,11 @@ def test_v2g_pickups_export_what_they_discharge_times_efficiency_and_motos_never
                 balance = float(ev.battery.energy_balance[t])
                 assert consumption == pytest.approx(balance * charger.get_efficiency(1.0, False), rel=1e-4)
                 floor = 1.0 - ev.battery.depth_of_discharge
-                assert float(ev.battery.soc[t]) >= floor - 1e-6
+                # Battery.charge limits the discharge with the SOC of the previous step; the standby loss of the
+                # hour (StorageDevice: stored x loss_coefficient, 1.6e-5/h on the trial27 pickups, ~0.3 Wh at the
+                # floor) is physical and also lowers a parked battery, so one step of it is allowed below the floor.
+                standby = float(getattr(ev.battery, 'loss_coefficient', 0.0) or 0.0) * floor
+                assert float(ev.battery.soc[t]) >= floor - standby - 1e-6
                 discharged -= consumption
         net = float(building.net_electricity_consumption[t])
         exported += max(0.0, -net)
@@ -315,11 +322,14 @@ def test_class_aggregation_reads_class_and_capacity_from_the_vehicle_definitions
     aggregator = ChargerClassAggregator(wrapped, normalized=False)
     defs = env.schema['electric_vehicles_def']
     expected = {}
-    for charger in env.buildings[0].electric_vehicle_chargers:
-        for name in charger.charger_simulation.electric_vehicle_id:
-            if isinstance(name, str) and name in defs:
-                kind = defs[name]['vehicle_class']
-                expected[kind] = max(expected.get(kind, 0.0), defs[name]['battery']['attributes']['capacity'])
+    # D-V6-90: with the online queue the charger files carry no vehicle ids ('NONE'); the fleet of the building is
+    # the vehicle definitions named after it.
+    prefix = env.buildings[0].name + '_'
+    for name, entry in defs.items():
+        if name.startswith(prefix) and entry.get('include', True):
+            kind = entry['vehicle_class']
+            expected[kind] = max(expected.get(kind, 0.0), entry['battery']['attributes']['capacity'])
+    assert expected
     assert aggregator.capacity[0] == pytest.approx(expected)
 
 

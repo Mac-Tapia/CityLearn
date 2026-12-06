@@ -4,6 +4,7 @@
 #   D-V6-75: the demand charge spread through a pending debt (cap c x p_ref per step, the rest at the last step)
 #   D-V6-97: carbon_ev_direct, the direct CO2 the EVs avoid, half of the CO2 axis (profile thesis_indicators_v9):
 #            tailpipe CO2 of the replaced combustion vehicle over the km of the trips the EV batteries served
+#   D-V6-125: carbon_ev_direct spread through a pending credit (cap c x d_ref per step, the rest at the last step)
 """CityLearn v3 MADRL thesis reward (moved from citylearn.reward_function, 2026-11-01).
 
 Canonical dotted path: ``citylearn.v3.reward.CityLearnV3MADRLRewardFunction``.
@@ -34,6 +35,11 @@ gross charge. The debt over c x p_ref_i is a local observation of every agent (`
 citylearn.dec_pomdp), so the reward stays Markovian for actor and critic. The bill and the KPIs settle the real
 month peak unchanged (citylearn.v3.bill).
 
+Direct CO2 (SPEC-016 D-V6-125, owner 2026-12-06): the avoided tailpipe CO2 of carbon_ev_direct is counted at the
+step a served trip is recorded, an impulse; it joins a pending credit of the building and every step emits
+min(credit, c x d_ref_i), c = ``ev_direct_spread_c`` (10), the last step the rest. The credit over c x d_ref_i is a
+local observation of every agent (``ev_direct_co2_credit``, citylearn.dec_pomdp); the KPI keeps each step's value.
+
 Export (SPEC-016 D-V6-69, owner 2026-12-04): PV and V2G surplus is stored in the BESS or exported to the public
 grid, never wasted, and the export enters the three axes: cost and CO2 on building net consumption, flexibility on
 the bidirectional district net power (|P| peak, |dP| ramp). The exported kWh is paid the export price of the step,
@@ -53,6 +59,7 @@ import numpy as np
 
 from citylearn.data import ZERO_DIVISION_PLACEHOLDER
 from citylearn.reward_function import Electric_Vehicles_Reward_Function
+from citylearn.v3.export_tariff import settle_scalar as _settle_step
 
 # SPEC-016 D-V6-101: references fitted on the training split, installed by frozen_baseline_references().
 _FROZEN_BASELINE_REFERENCES: dict = {"refs": None}
@@ -215,7 +222,7 @@ def scenario_catalog_axis_weights(scenario: str, catalog_path=None):
 #   weight 0 (never invented). See CITYLEARN_V3_REWARD_TERMS.
 # v8 — thesis_indicators_v8 (owner 2026-12-03, SPEC-015 D-M3-25): the v7 terms, each term and each axis
 #   divided by its mean magnitude in the uncontrolled run of the loaded split (set_baseline_series), so without
-#   control every weighted axis contributes exactly its E1/E2/E3 weight. Current profile of factura_v21.
+#   control every weighted axis contributes exactly its E1/E2/E3 weight. Profile of factura_v21 (retired).
 # v9 — thesis_indicators_v9 (owner 2026-12-05, SPEC-016 D-V6-97, order 'añadelo'): the v8 profile plus the direct
 #   CO2 the EVs avoid (tailpipe CO2 of the combustion vehicle of each class over the km of the trips the EV batteries
 #   served, owner 2026-12-05: «el CO2 directo es por cambio de VE de combustión interna») as the direct half of the CO2 axis (the grid terms are the indirect half; the E1/E2/E3 axis weights do
@@ -235,7 +242,7 @@ CITYLEARN_V3_REWARD_TERMS = {
     "carbon_ci_import": ("carbon", "ci_weighted_consumption", "tesis D-VD.2 Dim3 (~578): CI-weighted consumption, import weighted by hourly CI, max(0,P)*xi", "defined"),
     "carbon_ev_direct": ("carbon", "ev_co2_avoided_direct", "SPEC-016 D-V6-97 (owner 2026-12-05, 'el CO2 directo es por cambio de VE de combustion interna'): minus the tailpipe CO2 the EVs avoid in the step, sum over vehicle classes of the trip energy the batteries served (internal/runtime.py _endogenous_trip, above the 1 - DoD floor) / kwh_per_km x tailpipe_co2_kg_per_km of the class (schema electric_vehicle_classes, ev_v6.yaml); unserved trips, V2G cycles, losses and the final SOC do not count", "defined"),
     "cost_net": ("cost", "electricity_cost_total", "tesis D-VD.3 Dim1 (~583); cap2 §2.2.8 p_imp*max(0,P)-p_exp*max(0,-P), p_exp = electricity_export_pricing (D-V6-69; = p_imp only without export_tariff)", "defined"),
-    "cost_delta": ("cost", "electricity_cost_delta", "tesis D-VD.3 Dim2 (~588); per step (P - P_baseline)*price", "defined"),
+    "cost_delta": ("cost", "electricity_cost_delta", "tesis D-VD.3 Dim2 (~588); per step settle(P) - settle(P_baseline), import at p_imp and export at electricity_export_pricing (SPEC-016 D-V6-121)", "defined"),
     "cost_peak_billing": ("cost", "peak_billing", "tesis D-VD.3 Dim3 (~593, 974); SPEC-016 D-V6-8 / D04: in a block hour p_pot*max(0, P - month peak so far in 18:00-23:00), p_pot from bill_tariff_<b>.csv (Osinergmin, D02); monthly sum = p_pot*block peak; 15-min window = 1 hourly step", "defined"),
     "cost_price_signal": ("cost", "price_signal_deviation", "tesis D-VD.3 Dim3 (~593); CityLearn v3 defines it per episode (objectives.py:360), no per-step form", "pending_owner"),
 }
@@ -248,7 +255,7 @@ _CITYLEARN_V3_BASE_PROFILE = {
     "reward_scale": 1.00,
     # Within-axis shares of the flexibility term (sum 1).
     # Subweights inside each axis (sum 1, identical for every MADRL profile and E1/E2/E3: the 3 MADRL of
-    # factura_v21 and the generic MADRL profile); the
+    # the current campaign and the generic MADRL profile); the
     # thesis gives no beta values, so defined terms share the axis equally and
     # pending_owner terms carry 0 until the owner fixes their formula or parameter.
     # SPEC-016 D-V6-103: dso_excess joins the defined flexibility terms (1/4 each); a site without connection limits
@@ -286,6 +293,14 @@ _CITYLEARN_V3_BASE_PROFILE = {
     # Engstrom et al. 2020): no step but the last exceeds c in normalized units. trial15 E1 measured the gross term
     # at 500 x its mean (Building_13, t = 7314), which made term_bound 1000, i.e. no bound in practice.
     "peak_billing_spread_c": 10.0,
+    # SPEC-016 D-V6-125 (owner 2026-12-06, «repartir con deuda»): the avoided tailpipe CO2 of carbon_ev_direct
+    # (D-V6-97) is an impulse, recorded only at the step a served trip is counted. Measured on iquitos_v6_trial27
+    # train_2023 E1 without control: non-zero in about 3 % of the hours and up to 331 x its mean (Building_11,
+    # t = 7593), which raised the global term_bound to 662 for every term. The same rule as D-V6-75: each step's
+    # avoided kg joins a pending credit of the building, every step emits min(credit, c x d_ref_i) (d_ref_i the
+    # building's carbon_ev_direct_term reference) and the last step emits the rest, so the episode total, the KPI
+    # and the reference are unchanged; the pending credit over c x d_ref_i is a local observation.
+    "ev_direct_spread_c": 10.0,
     "bess_cycle_weight": 0.10,
     # Audit 2026-12-04: the cycling term is |delta SOC| x capacity / (nominal power x step), the energy moved as a
     # share of what the BESS can move in one step (linear, 1 only at full power). bess_cycle_scale (|delta SOC|
@@ -356,6 +371,7 @@ class CityLearnV3MADRLRewardFunction(Electric_Vehicles_Reward_Function):
         self._building_scales: List[float] = []
         self._baseline_refs = None
         self._peak_debt: List[float] = []      # D-V6-75: pending demand charge per building, in currency
+        self._direct_credit: List[float] = []  # D-V6-125: pending avoided tailpipe CO2 per building, in kg
         self._step_index = 0
         self._reset_day()
 
@@ -384,6 +400,27 @@ class CityLearnV3MADRLRewardFunction(Electric_Vehicles_Reward_Function):
         c = self._spread_c()
         return [float(self._peak_debt[i]) / (c * float(refs[i])) if i < len(self._peak_debt) and i < len(refs)
                 else 0.0 for i in range(len(refs))]
+
+    # --- SPEC-016 D-V6-125: spread direct CO2 credit --------------------------------------------------------------
+    def _direct_spread_c(self) -> float:
+        return max(float(self.profile.get("ev_direct_spread_c", 10.0)), ZERO_DIVISION_PLACEHOLDER)
+
+    def direct_credit_state(self) -> List[float]:
+        """Pending avoided tailpipe CO2 of each building over c x d_ref_i (the steps of full emission still owed): the
+        local observation that keeps the spread direct term Markovian (D-V6-125). 0 where the term does not apply."""
+        refs = (self._baseline_refs or {}).get("carbon_ev_direct_term") or []
+        c = self._direct_spread_c()
+        return [float(self._direct_credit[i]) / (c * float(refs[i]))
+                if i < len(self._direct_credit) and refs[i] else 0.0 for i in range(len(refs))]
+
+    def direct_credit_bound(self, index: int) -> float:
+        """Declared upper bound of ``direct_credit_state()[index]`` (D-V6-125): twice the largest pending credit of
+        the uncontrolled run of the fitted split (``ev_direct_credit_peak``, frozen from train with the other
+        references, D-V6-101), at least 1. The uncontrolled run charges every EV immediately, so it serves at least
+        the trip energy a controlled run serves; a held-out excess is clipped and recorded (D-V6-100)."""
+        peaks = (self._baseline_refs or {}).get("ev_direct_credit_peak") or []
+        peak = peaks[index] if index < len(peaks) and peaks[index] is not None else 0.0
+        return max(2.0 * float(peak), 1.0)
 
     def peak_debt_bound(self, index: int, rate_max: float, peak_bound_kw: float, episode_steps: int) -> float:
         """Declared upper bound of ``peak_debt_state()[index]`` (D-V6-75).
@@ -493,7 +530,7 @@ class CityLearnV3MADRLRewardFunction(Electric_Vehicles_Reward_Function):
         directs = list(ev_direct_series) if ev_direct_series is not None else [None]*len(nets)
         if len(directs) != len(nets):
             raise ValueError("set_baseline_series needs one direct CO2 series (or None) per building")
-        direct_refs = []
+        direct_refs, credit_peaks = [], []
         for i, (net, price, carbon, bill) in enumerate(zip(nets, price_series, carbon_series, bills)):
             price = np.nan_to_num(np.asarray(price, dtype=float).reshape(-1)[:length])
             # SPEC-016 D-V6-69 (owner 2026-12-04): the uncontrolled export is credited at the export tariff (net billing if absent).
@@ -527,12 +564,21 @@ class CityLearnV3MADRLRewardFunction(Electric_Vehicles_Reward_Function):
                 peak0 = self.spread_demand_charge(gross, self._spread_c() * p_ref) / p_ref
             direct = None if directs[i] is None else np.nan_to_num(np.asarray(directs[i], dtype=float).reshape(-1))
             d_ref = None
+            direct0, credit_peak = None, None
             if direct is not None and direct.size >= length and float(np.mean(np.abs(direct[:length]))) > eps:
                 direct = direct[:length]
                 d_ref = float(np.mean(np.abs(direct)))
+                # D-V6-125: the same spread rule as calculate (cap c x d_ref, the last step emits the rest); the
+                # pending credit of the replay, over c x d_ref, gives the declared bound of its observation.
+                cap = self._direct_spread_c() * d_ref
+                emitted = self.spread_demand_charge(direct, cap)
+                pending = np.cumsum(np.maximum(direct, 0.0)) - np.cumsum(emitted)
+                direct0 = emitted / d_ref
+                credit_peak = float(np.max(pending)) / cap if pending.size else 0.0
             direct_refs.append(d_ref)
+            credit_peaks.append(credit_peak)
             building_norms.append({"carbon_net": net * carbon / c_ref, "carbon_ci_import": imported * carbon / i_ref,
-                                   "carbon_ev_direct": (-direct / d_ref) if d_ref else None,
+                                   "carbon_ev_direct": (-direct0) if d_ref else None,
                                    "cost_net": cost / p_ref, "cost_peak_billing": peak0,
                                    "bill": bill is not None})
             carbon_refs.append(c_ref)
@@ -541,9 +587,9 @@ class CityLearnV3MADRLRewardFunction(Electric_Vehicles_Reward_Function):
         largest = max([float(np.max(np.abs(v))) for v in flex_norm.values()]
                       + [float(np.max(np.abs(v))) for row in building_norms for k, v in row.items()
                          if k != "bill" and v is not None])
-        # Declared (audit 2026-12-05, M-4, not changed in code; to be measured in the pilot): term_bound is one global
-        # bound, so the direct term carbon_ev_direct (D-V6-97) enters ``largest`` and can raise the bound of every
-        # term; a building whose uncontrolled EV charging is very uneven over the split widens the bound for all.
+        # term_bound is one global bound. The audit of 2026-12-05 (M-4) declared that the impulse of carbon_ev_direct
+        # could raise it for every term; measured on trial27 (331 x its mean), D-V6-125 spreads that term like the
+        # demand charge, so it enters ``largest`` at most c except for the rest emitted at the last step.
         bound = max(float(self.profile.get("term_bound", 4.0)), 2.0 * largest, eps)
         flex_w = self._flex_weights()
         flex0 = -sum(float(flex_w.get(k, 0.0)) * np.clip(v, -bound, bound) for k, v in flex_norm.items())
@@ -553,7 +599,11 @@ class CityLearnV3MADRLRewardFunction(Electric_Vehicles_Reward_Function):
             # D-V6-97: without the direct series the building keeps the indirect terms at the same axis total.
             step_carbon_w = carbon_w if row["carbon_ev_direct"] is not None else self._without_term(carbon_w, "carbon_ev_direct")
             carbon0 = -sum(float(step_carbon_w.get(k, 0.0)) * np.clip(row[k], -bound, bound)
-                           for k in ("carbon_net", "carbon_ci_import", "carbon_ev_direct") if row[k] is not None)
+                           for k in ("carbon_net", "carbon_ci_import") if row[k] is not None)
+            # D-V6-125: the spread direct credit is bounded by c by construction and is not clipped (as in calculate),
+            # so its episode total stays the avoided CO2 of the run.
+            if row["carbon_ev_direct"] is not None:
+                carbon0 = carbon0 - float(step_carbon_w.get("carbon_ev_direct", 0.0)) * row["carbon_ev_direct"]
             # D-V6-75: the spread demand charge is bounded by c by construction and is not clipped (as in calculate),
             # so its episode total stays the gross charge.
             cost0 = -(float(step_w.get("cost_net", 0.0)) * np.clip(row["cost_net"], -bound, bound)
@@ -583,6 +633,8 @@ class CityLearnV3MADRLRewardFunction(Electric_Vehicles_Reward_Function):
             "carbon_term": carbon_refs,
             "carbon_import_term": import_refs,
             "carbon_ev_direct_term": direct_refs,
+            "ev_direct_spread_c": self._direct_spread_c(),
+            "ev_direct_credit_peak": credit_peaks,
             "cost_term": cost_refs,
             "carbon_axis": carbon_axis,
             "cost_axis": cost_axis,
@@ -825,6 +877,8 @@ class CityLearnV3MADRLRewardFunction(Electric_Vehicles_Reward_Function):
         # checkpoints are taken at episode ends, where the last step has emitted the whole debt, and the resumed
         # attempt starts with reset(), so the debt never needs to be stored in a checkpoint.
         self._peak_debt = []
+        # D-V6-125: the pending direct CO2 credit starts at 0 every episode, for the same reason as the debt.
+        self._direct_credit = []
         self._step_index = 0
 
     @property
@@ -1106,7 +1160,10 @@ class CityLearnV3MADRLRewardFunction(Electric_Vehicles_Reward_Function):
             final_step = steps > 0 and step_index >= steps - 1
         if len(self._peak_debt) != len(observations):
             self._peak_debt = [0.0] * len(observations)
+        if len(self._direct_credit) != len(observations):
+            self._direct_credit = [0.0] * len(observations)
         spread_c = self._spread_c()
+        direct_c = self._direct_spread_c()
 
         for i, (observation, net_value) in enumerate(zip(observations, net_values)):
             import_kwh = max(net_value, 0.0)
@@ -1148,6 +1205,14 @@ class CityLearnV3MADRLRewardFunction(Electric_Vehicles_Reward_Function):
             direct_ref = self._baseline_ref("carbon_ev_direct_term", i)
             direct_applicable = direct_kg is not None and bool(direct_ref)
             step_carbon_w = carbon_w if direct_applicable else self._without_term(carbon_w, "carbon_ev_direct")
+            # D-V6-125: the avoided kg of the step joins the building's pending credit and the step emits
+            # min(credit, c x d_ref_i), the rest at the last step; the KPI keeps the avoided CO2 of each step.
+            gross_direct_kg = max(direct_kg or 0.0, 0.0)
+            emitted_direct_kg = gross_direct_kg
+            if direct_applicable:
+                credit = self._direct_credit[i] + gross_direct_kg
+                emitted_direct_kg = credit if final_step else min(credit, direct_c * direct_ref)
+                self._direct_credit[i] = credit - emitted_direct_kg
             # D-V6-69: export paid electricity_export_pricing (net billing only without export_tariff) and
             # displacing thermal generation.
             axis_terms = {
@@ -1156,11 +1221,15 @@ class CityLearnV3MADRLRewardFunction(Electric_Vehicles_Reward_Function):
                                  (net_value - baseline_net) * carbon / carbon_scale, step_carbon_w),
                 "carbon_ci_import": (import_kwh * carbon, import_kwh * carbon / import_scale, step_carbon_w),
                 # D-V6-97: an avoided tailpipe emission lowers the axis's emissions (raw = - avoided kg).
-                "carbon_ev_direct": (-(direct_kg or 0.0),
-                                     -(direct_kg or 0.0) / direct_ref if direct_applicable else 0.0, step_carbon_w),
+                "carbon_ev_direct": (-emitted_direct_kg,
+                                     -emitted_direct_kg / direct_ref if direct_applicable else 0.0, step_carbon_w),
                 "cost_net": (net_value * step_price, net_value * step_price / cost_scale, step_cost_w),
-                "cost_delta": ((net_value - baseline_net) * price,
-                               (net_value - baseline_net) * price / cost_scale, step_cost_w),
+                # SPEC-016 D-V6-121: the delta settles both nets as the bill and the KPI electricity_cost_delta do
+                # (import at the purchase price, export, V2G included, at the export price), never (P - P0) x p_imp.
+                "cost_delta": (_settle_step(net_value, price, export_price)
+                               - _settle_step(baseline_net, price, export_price),
+                               (_settle_step(net_value, price, export_price)
+                                - _settle_step(baseline_net, price, export_price)) / cost_scale, step_cost_w),
                 # P-V6-24: normalized as daily_peak, kW increment / peak_reference_kw (the USD value / the generic
                 # cost scale would saturate above about 1.2 kW and make the term binary).
                 # D-V6-64: the demand charge in currency over the cost_net reference of the uncontrolled run; a bare
@@ -1174,8 +1243,9 @@ class CityLearnV3MADRLRewardFunction(Electric_Vehicles_Reward_Function):
             carbon_component = 0.0
             cost_component = 0.0
             for name, (raw, norm, weights) in axis_terms.items():
-                if spread and name == "cost_peak_billing":
-                    bounded, saturated = float(norm), 0.0      # D-V6-75: bounded by c by construction, not clipped
+                if (spread and name == "cost_peak_billing") or (direct_applicable and name == "carbon_ev_direct"):
+                    # D-V6-75 and D-V6-125: bounded by c by construction, not clipped
+                    bounded, saturated = float(norm), 0.0
                 else:
                     bounded, saturated = self._bounded_signed(norm, term_bound)
                 building_terms.update({f"raw_{name}": float(raw), f"norm_{name}": float(norm),
@@ -1252,6 +1322,9 @@ class CityLearnV3MADRLRewardFunction(Electric_Vehicles_Reward_Function):
                 "raw_cost_peak_billing_gross": float(gross_peak_billing),
                 "cost_peak_billing_spread": bool(spread),
                 "peak_billing_debt": float(self._peak_debt[i]),
+                # D-V6-125: the avoided tailpipe CO2 of the step (what the KPI counts) and the credit still to emit
+                "raw_carbon_ev_direct_gross": -float(gross_direct_kg),
+                "ev_direct_credit": float(self._direct_credit[i]),
                 "norm_ev_violation": ev_terms["norm_ev_violation"],
                 "norm_bess_cycle": norm_bess,
                 "bounded_ev_violation": ev_terms["bounded_ev_violation"],
