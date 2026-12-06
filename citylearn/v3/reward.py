@@ -68,6 +68,24 @@ def frozen_baseline_references(refs):
     finally:
         _FROZEN_BASELINE_REFERENCES["refs"] = previous
 
+
+# SPEC-016 D-V6-103 (owner 2026-12-05, «aprender los límites», «máxima demanda de 2023»): import and export limit of
+# the connection point with the public grid, kW. The campaign fits them from the design-year bills
+# (uc3m.application.dataset.grid_connection) and installs them here; a reward built inside the block keeps them and
+# its dso_excess term is active. Nothing is curtailed: the limit is a learning signal, every surplus kWh is exported.
+_GRID_CONNECTION: dict = {"limits": None}
+
+
+@contextlib.contextmanager
+def grid_connection_limits(limits):
+    """Serve {'import_kw', 'export_kw'} of the connection point to every reward built inside the block (None: none)."""
+    previous = _GRID_CONNECTION["limits"]
+    _GRID_CONNECTION["limits"] = dict(limits) if limits else None
+    try:
+        yield
+    finally:
+        _GRID_CONNECTION["limits"] = previous
+
 CITYLEARN_V3_HIERARCHY_LEVELS = {
     "primary": 0.60,
     "secondary": 0.25,
@@ -211,7 +229,7 @@ CITYLEARN_V3_REWARD_TERMS = {
     "daily_peak": ("flex", "peak_average", "tesis Tabla 2.1 D-VD.1 Dim1 (~553); increment of the daily max|P| (the v3 KPI definition; the fork's evaluate_v2 uses |P| too since D-V6-64, upstream CityLearn signed P)", "defined"),
     "ramp": ("flex", "ramping_average", "tesis D-VD.1 Dim2 (~558); |P(t)-P(t-1)| both directions, linear since 2026-12-04 (cap2 §2.2.8 wrote beta1*(dP)^2)", "defined"),
     "load_factor": ("flex", "one_minus_load_factor_average", "tesis D-VD.1 Dim3 (~563); exact daily increment of 1-mean|P|/max|P|", "defined"),
-    "dso_excess": ("flex", "dso_excess", "cap2.md:345-349 r^(3) beta2 term max(0, P_com - P_lim_DSO)^2; P_lim_DSO has no value in the repository", "pending_owner"),
+    "dso_excess": ("flex", "dso_excess", "cap2.md:345-349 r^(3) beta2 term; SPEC-016 D-V6-103 (owner 2026-12-05): max(0, P - L_imp) + max(0, -P - L_exp) on the district net power, L_imp = sum of the design-year bill maximum demand (2655.5 kW in iquitos_v6_trial24), L_exp = L_imp (declared assumption), linear like the ramp (D-V6-64); not applicable without limits", "defined"),
     "carbon_net": ("carbon", "carbon_emissions_total", "tesis D-VD.2 Dim1 (~568); cap2 §2.2.8 xi*max(0,P)-xi_disp*max(0,-P), xi_disp = xi (export displaces thermal generation, D-V6-67)", "defined"),
     "carbon_delta": ("carbon", "carbon_emissions_delta", "tesis D-VD.2 Dim2 (~573); per step (P - P_baseline)*xi, baseline = CityLearn WITHOUT_STORAGE_BUT_WITH_PV", "defined"),
     "carbon_ci_import": ("carbon", "ci_weighted_consumption", "tesis D-VD.2 Dim3 (~578): CI-weighted consumption, import weighted by hourly CI, max(0,P)*xi", "defined"),
@@ -233,7 +251,9 @@ _CITYLEARN_V3_BASE_PROFILE = {
     # factura_v21 and the generic MADRL profile); the
     # thesis gives no beta values, so defined terms share the axis equally and
     # pending_owner terms carry 0 until the owner fixes their formula or parameter.
-    "flex_subweights": {"daily_peak": 1.0 / 3.0, "ramp": 1.0 / 3.0, "load_factor": 1.0 / 3.0, "dso_excess": 0.0},
+    # SPEC-016 D-V6-103: dso_excess joins the defined flexibility terms (1/4 each); a site without connection limits
+    # drops it and keeps 1/3 each (_without_term).
+    "flex_subweights": {"daily_peak": 0.25, "ramp": 0.25, "load_factor": 0.25, "dso_excess": 0.25},
     # SPEC-016 D-V6-64 (audit 2026-12-04): the uncontrolled net P_b is exogenous, so xi (P - P_b) = xi P - const and
     # the delta terms only doubled the weight of the net term (effective 2/3 net, 1/3 import). They leave the
     # weighted reward (subweight 0, still computed and still KPIs); the remaining terms share each axis 1/2-1/2.
@@ -453,6 +473,12 @@ class CityLearnV3MADRLRewardFunction(Electric_Vehicles_Reward_Function):
         }
         flex_norm = {"daily_peak": peak_increment / refs["daily_peak"], "ramp": ramp / refs["ramp"],
                      "load_factor": lf_increment / refs["load_factor"]}
+        # SPEC-016 D-V6-103: the excess over the connection-point limits of the uncontrolled run sets its reference.
+        self._grid_limits = self._connection_limits()
+        if self._grid_limits is not None:
+            excess = self._excess(district, self._grid_limits)
+            refs["dso_excess"] = max(float(np.mean(excess)), eps)
+            flex_norm["dso_excess"] = excess / refs["dso_excess"]
         carbon_w = dict(self.profile.get("carbon_subweights") or {})
         cost_w = dict(self.profile.get("cost_subweights") or {})
         bills = list(bill_series) if bill_series is not None else [None] * len(nets)
@@ -519,7 +545,7 @@ class CityLearnV3MADRLRewardFunction(Electric_Vehicles_Reward_Function):
         # bound, so the direct term carbon_ev_direct (D-V6-97) enters ``largest`` and can raise the bound of every
         # term; a building whose uncontrolled EV charging is very uneven over the split widens the bound for all.
         bound = max(float(self.profile.get("term_bound", 4.0)), 2.0 * largest, eps)
-        flex_w = dict(self.profile.get("flex_subweights") or {})
+        flex_w = self._flex_weights()
         flex0 = -sum(float(flex_w.get(k, 0.0)) * np.clip(v, -bound, bound) for k, v in flex_norm.items())
         carbon_axis, cost_axis = [], []
         for row in building_norms:
@@ -563,6 +589,8 @@ class CityLearnV3MADRLRewardFunction(Electric_Vehicles_Reward_Function):
             "carbon_district_weight": [n * c / carbon_total if carbon_total > eps else 1.0 for c in carbon_refs],
             "cost_district_weight": [n * c / cost_total if cost_total > eps else 1.0 for c in cost_refs],
         }
+        if self._grid_limits is not None:
+            self._baseline_refs["grid_connection"] = dict(self._grid_limits)
         frozen = _FROZEN_BASELINE_REFERENCES.get("refs")
         if frozen is not None:
             # SPEC-016 D-V6-101 (audit 2026-12-05, I1): a held-out split reuses the references fitted on train, so a
@@ -572,7 +600,41 @@ class CityLearnV3MADRLRewardFunction(Electric_Vehicles_Reward_Function):
                 raise ValueError(f"frozen baseline references cover {len(frozen.get('cost_term') or [])} buildings, "
                                  f"the loaded split has {n}")
             self._baseline_refs = {**copy.deepcopy(frozen), "steps": int(length), "frozen_from": "train"}
+            if frozen.get("grid_connection"):
+                self._grid_limits = dict(frozen["grid_connection"])
         return dict(self._baseline_refs)
+
+    def _connection_limits(self):
+        """SPEC-016 D-V6-103: {'import_kw', 'export_kw'} of the connection point, or None (no limit): the installed
+        campaign limits, else the profile's dso_limit_kw (import only, a bare reward function)."""
+        installed = _GRID_CONNECTION.get("limits")
+        if installed:
+            return {"import_kw": installed.get("import_kw"), "export_kw": installed.get("export_kw")}
+        limit = self.profile.get("dso_limit_kw")
+        return None if limit is None else {"import_kw": float(limit), "export_kw": None}
+
+    @staticmethod
+    def _excess(power, limits):
+        """kW of district net power over the import limit plus kW of export over the export limit."""
+        power = np.asarray(power, dtype=float)
+        excess = np.zeros_like(power)
+        if limits.get("import_kw") is not None:
+            excess = excess + np.maximum(0.0, power - float(limits["import_kw"]))
+        if limits.get("export_kw") is not None:
+            excess = excess + np.maximum(0.0, -power - float(limits["export_kw"]))
+        return excess
+
+    def _flex_weights(self) -> Mapping[str, float]:
+        weights = dict(self.profile.get("flex_subweights") or {})
+        return weights if getattr(self, "_grid_limits", None) is not None else self._without_term(weights, "dso_excess")
+
+    def grid_headroom(self) -> Tuple[Any, Any]:
+        """SPEC-016 D-V6-103: kW the last step's district power leaves to the import and to the export limit
+        (negative over the limit; None without that limit), as the agents observe it before the next step."""
+        limits = getattr(self, "_grid_limits", None) or {}
+        last = 0.0 if self._last_district_power is None else float(self._last_district_power)
+        imp, exp = limits.get("import_kw"), limits.get("export_kw")
+        return (None if imp is None else float(imp) - last, None if exp is None else float(exp) + last)
 
     def _hours_per_step(self) -> float:
         seconds = self._safe_float((self.env_metadata or {}).get("seconds_per_time_step"), 3600.0) or 3600.0
@@ -984,7 +1046,7 @@ class CityLearnV3MADRLRewardFunction(Electric_Vehicles_Reward_Function):
         reward_scale = float(profile.get("reward_scale", 1.0))
         bess_cycle_weight = float(profile.get("bess_cycle_weight", 0.0))
         bess_cycle_scale = max(float(profile.get("bess_cycle_scale", 0.05)), ZERO_DIVISION_PLACEHOLDER)
-        flex_w = dict(profile.get("flex_subweights") or {})
+        flex_w = self._flex_weights()
         carbon_w = dict(profile.get("carbon_subweights") or {})
         cost_w = dict(profile.get("cost_subweights") or {})
 
@@ -1005,8 +1067,10 @@ class CityLearnV3MADRLRewardFunction(Electric_Vehicles_Reward_Function):
         day_lf = 0.0 if day_max <= ZERO_DIVISION_PLACEHOLDER else 1.0 - (self._day_sum / self._day_steps) / day_max
         lf_increment = day_lf - self._day_lf
         self._day_max, self._day_lf = day_max, day_lf
-        dso_limit = profile.get("dso_limit_kw")
-        dso_excess = 0.0 if dso_limit is None else max(0.0, district_power - float(dso_limit))
+        limits = getattr(self, "_grid_limits", None)
+        if limits is None and not self._baseline_refs:
+            limits = self._grid_limits = self._connection_limits()
+        dso_excess = 0.0 if limits is None else float(self._excess(district_power, limits))
         # SPEC-015 D-M3-25: with the uncontrolled references each term is relative to its own mean magnitude without
         # control; without them (a bare reward function) the fixed kW references remain.
         flex_refs = (self._baseline_refs or {}).get("flex_terms") or {}
@@ -1015,7 +1079,8 @@ class CityLearnV3MADRLRewardFunction(Electric_Vehicles_Reward_Function):
             "daily_peak": (peak_increment, peak_increment / (peak_scale or n_buildings * peak_reference)),
             "ramp": (district_ramp, district_ramp / (ramp_scale or n_buildings * ramp_reference)),
             "load_factor": (lf_increment, lf_increment / (lf_scale or 1.0)),
-            "dso_excess": (dso_excess, (dso_excess / (n_buildings * peak_reference)) ** 2),
+            # D-V6-103: linear, over its uncontrolled mean magnitude (a bare reward function: n x peak_reference)
+            "dso_excess": (dso_excess, dso_excess / (flex_refs.get("dso_excess") or n_buildings * peak_reference)),
         }
         shared = {}
         flex_component = 0.0

@@ -324,16 +324,24 @@ class CityLearnDecPOMDPEnv(ParallelEnv):
     # [-10, 10] and [0, 10] (the critic extras' bound); normalized, the power is (x / 10 + 1) / 2 and the day values
     # are over 10, all in [0, 1]. One meter at the connection point measures them in the field (SPEC-019 D-19.6, one MADRL team per connection point). They make the shared
     # flexibility terms Markovian for every actor and for MAAC's critic, which reads the agents' observations.
-    GRID_FIELDS = ("grid_district_net_power", "grid_day_max_abs_power", "grid_day_mean_abs_power")
+    # SPEC-016 D-V6-103 (owner 2026-12-05, 'aprender los limites'): the headroom of the last step's district power to
+    # the import and export limits of the connection point (CityLearnV3MADRLRewardFunction.grid_headroom), signed
+    # (negative over the limit) and in the same unit; a site without limits observes the full bound (no constraint).
+    GRID_FIELDS = ("grid_district_net_power", "grid_day_max_abs_power", "grid_day_mean_abs_power",
+                   "grid_import_headroom", "grid_export_headroom")
     GRID_BOUND = 10.0
+    _GRID_SIGNED = (0, 3, 4)
 
     def _grid_bounds(self) -> Tuple[np.ndarray, np.ndarray]:
         # SPEC-016 D-V6-101, audit 2026-12-05 (B1): normalized observations live in [0, 1] (the training adapter clips them there), so
         # the signed district power is encoded as (x / GRID_BOUND + 1) / 2: 0.5 is no exchange, below 0.5 export.
+        n = len(self.GRID_FIELDS)
         if self._bill_normalized:
-            return np.zeros(3, dtype=np.float32), np.ones(3, dtype=np.float32)
+            return np.zeros(n, dtype=np.float32), np.ones(n, dtype=np.float32)
         bound = self.GRID_BOUND
-        return (np.asarray([-bound, 0.0, 0.0], dtype=np.float32), np.asarray([bound, bound, bound], dtype=np.float32))
+        low = np.zeros(n, dtype=np.float32)
+        low[list(self._GRID_SIGNED)] = -bound
+        return low, np.full(n, bound, dtype=np.float32)
 
     def _with_grid_space(self, space: spaces.Box) -> spaces.Box:
         low, high = self._grid_bounds()
@@ -348,10 +356,13 @@ class CityLearnDecPOMDPEnv(ParallelEnv):
         reward_function = getattr(core, "reward_function", None)
         last, day_max, day_mean = reward_function.observed_grid_state(self._next_hour())
         scale = self._flex_scale(reward_function, day_max)
+        headroom = reward_function.grid_headroom() if hasattr(reward_function, "grid_headroom") else (None, None)
         values = np.asarray([last, day_max, day_mean], dtype=np.float64) / scale
+        values = np.concatenate([values, [self.GRID_BOUND if h is None else float(h) / scale for h in headroom]])
         if self._bill_normalized:
             values = values / self.GRID_BOUND
-            values[0] = (values[0] + 1.0) / 2.0
+            signed = list(self._GRID_SIGNED)
+            values[signed] = (values[signed] + 1.0) / 2.0
         low, high = self._grid_bounds()
         return np.clip(values, low, high).astype(np.float32)
 
