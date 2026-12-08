@@ -1068,6 +1068,41 @@ class BuildingOpsService:
         factor = allowed_kw/discharge_kw
         return {cid: (a*factor if requests.get(cid, 0.0) < 0.0 else a) for cid, a in actions.items()}
 
+    def _apply_dispatch_rule(self, actions: Optional[Mapping[str, float]], electrical_storage_action: Optional[float],
+                             cooling_device_action: Optional[float] = None):
+        """SPEC-016 D-V6-131: rescale the BESS and V2B actions to the powers ``citylearn.v3.dispatch.project`` allows.
+
+        The base is every load of the step with its actions (the cooling the thermostat lets the unit deliver) minus
+        the PV; the EV charge and the V2B discharge are the requests of the sockets with a connected vehicle; the
+        BESS power is the one its state of charge allows. A BESS or V2B power the flow does not allow is cut, never
+        raised: the agent decides how much inside the flow."""
+        from citylearn.v3 import dispatch
+        building = self.building
+        lookup = getattr(building, '_charger_lookup', None) or {
+            c.charger_id: c for c in (building.electric_vehicle_chargers or [])}
+        requests = {cid: self._charger_requested_power_kw(lookup[cid], a) for cid, a in (actions or {}).items()
+                    if cid in lookup and getattr(lookup[cid], 'connected_electric_vehicle', None) is not None}
+        charge_kw = sum(kw for kw in requests.values() if kw > 0.0)
+        discharge_kw = -sum(kw for kw in requests.values() if kw < 0.0)
+        base_kw, _ = self._estimate_non_controllable_base_power()
+        base_kw += self._controlled_cooling_correction_kw(cooling_device_action)
+        has_bess = 'electrical_storage' in building.active_actions and electrical_storage_action is not None             and np.isfinite(electrical_storage_action)
+        storage_kw = self._effective_storage_power_kw(electrical_storage_action) if has_bess else 0.0
+        t = int(building.time_step)
+        hours = getattr(building.energy_simulation, 'hour', None)
+        hour = int(hours[t]) if hours is not None and t < len(hours) else None
+        valley = dispatch.valley_flag(building._dispatch_rule, hour)
+        bess_kw, v2b_kw = dispatch.project(base_kw, charge_kw, discharge_kw, storage_kw, valley)
+        building._dispatch_last = {'base_kw': base_kw, 'ev_charge_kw': charge_kw, 'v2b_requested_kw': discharge_kw,
+                                   'v2b_kw': v2b_kw, 'bess_requested_kw': storage_kw, 'bess_kw': bess_kw,
+                                   'valley': valley}
+        if has_bess and abs(bess_kw) < abs(storage_kw) - 1e-9:
+            electrical_storage_action = self._storage_action_from_power_kw(bess_kw)
+        if discharge_kw > 1e-9 and v2b_kw < discharge_kw - 1e-9:
+            factor = v2b_kw/discharge_kw
+            actions = {cid: (a*factor if requests.get(cid, 0.0) < 0.0 else a) for cid, a in actions.items()}
+        return actions, electrical_storage_action
+
     def _effective_storage_power_kw(self, action: Optional[float]) -> float:
         """BESS power the action can really move this step: a charge is limited by the room left, a discharge by
         the energy above the minimum SOC (1 - depth_of_discharge), both on the grid side."""
@@ -1131,7 +1166,12 @@ class BuildingOpsService:
         building._charging_constraint_penalty_kwh = 0.0
         building._charging_constraint_last_penalty_kwh = 0.0
         actions = self._limit_ev_actions_physically(actions)
-        actions = self._cap_ev_discharge_to_demand(actions, electrical_storage_action, cooling_device_action)
+        if getattr(building, '_dispatch_rule', None):
+            # SPEC-016 D-V6-131 (owner 2026-12-08): the dispatch flow every MADRL learns inside
+            actions, electrical_storage_action = self._apply_dispatch_rule(
+                actions, electrical_storage_action, cooling_device_action)
+        else:
+            actions = self._cap_ev_discharge_to_demand(actions, electrical_storage_action, cooling_device_action)
 
         if not building._charging_constraints_enabled:
             return actions, electrical_storage_action

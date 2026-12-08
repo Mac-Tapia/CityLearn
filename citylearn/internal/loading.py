@@ -557,6 +557,10 @@ class CityLearnLoadingService:
         mode = schema.get('electric_vehicle_discharge_limit')
         building._ev_discharge_mode = mode
         building._ev_discharge_to_demand = mode == 'building_demand'
+        # SPEC-016 D-V6-131 (owner 2026-12-08): the dispatch flow of the building (citylearn.v3.dispatch): the root
+        # ``dispatch_rule`` turns it on; the building entry adds its own valley hours.
+        root_rule = schema.get('dispatch_rule')
+        building._dispatch_rule = None if not root_rule else {**root_rule, **(building_schema.get('dispatch_rule') or {})}
         # Export limit of the building's connection point (kW); None = no traceable value, declared in SPEC-016.
         export_limit = schema.get('electric_vehicle_export_limit_kw')
         building._ev_export_limit_kw = None if export_limit is None else float(export_limit)
