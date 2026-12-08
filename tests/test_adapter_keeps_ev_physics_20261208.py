@@ -20,14 +20,14 @@ if str(SCRIPTS_DIR) not in sys.path:
 import citylearn_v3_training_common as common  # noqa: E402
 from citylearn.internal.runtime import CityLearnRuntimeService  # noqa: E402
 
-SCHEMA = ROOT/"data"/"campaigns"/"iquitos_v6_trial27"/"splits"/"train_2023"/"schema.json"
+SCHEMA = ROOT/"data"/"campaigns"/"iquitos_v6_trial29"/"splits"/"train_2023"/"schema.json"
 
 
 def test_the_adapter_does_not_replace_the_runtime_ev_simulation():
     assert not hasattr(common, "_install_ev_sim_fast_patch")
     if not SCHEMA.is_file():
         import pytest
-        pytest.skip("trial27 dataset not built in this checkout")
+        pytest.skip("trial29 dataset not built in this checkout")
     adapter = common.CityLearnV3BackendAdapter(schema_path=str(SCHEMA), scenario="E2", seed=901, episode_time_steps=72)
     try:
         core = adapter._core_env()

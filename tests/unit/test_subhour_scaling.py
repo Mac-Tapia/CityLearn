@@ -192,7 +192,10 @@ def test_battery_degradation_uses_step_energy_without_extra_ratio_scaling():
 
 
 def test_env_supports_subhour_seconds_per_time_step():
-    schema = 'data/datasets/citylearn_challenge_2022_phase_all_plus_evs/schema.json'
+    # relative to this file: the suite also runs from the parent repository (its gate runs CityLearn/tests)
+    from pathlib import Path
+    schema = str(Path(__file__).resolve().parents[2]/'data'/'datasets'/'citylearn_challenge_2022_phase_all_plus_evs'
+                 /'schema.json')
     env = CityLearnEnv(
         schema,
         central_agent=True,

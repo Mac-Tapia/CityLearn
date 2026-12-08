@@ -1,7 +1,7 @@
 """WP-ENV, owner's decisions of 2026-12-04: envelope bounds with sources (D-V6-65), export price (D-V6-69) and the
 unmanaged EV charging of the uncontrolled reference (D-V6-70).
 
-Integration tests load one building of the parent's current dataset, iquitos_v6_trial27, and are skipped when it
+Integration tests load one building of the parent's current dataset, iquitos_v6_trial29, and are skipped when it
 is not in the checkout or not verified.
 """
 from __future__ import annotations

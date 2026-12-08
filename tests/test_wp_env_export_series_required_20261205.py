@@ -15,15 +15,15 @@ import pandas as pd
 import pytest
 
 ROOT = Path(__file__).resolve().parents[2]
-DATASET = ROOT / 'data/campaigns/iquitos_v6_trial27/dataset'
+DATASET = ROOT / 'data/campaigns/iquitos_v6_trial29/dataset'
 
 
 def _schema(building='Building_2', steps=48):
     accepted = DATASET.parent / 'dataset_acceptance.json'
     if not (DATASET / 'schema.json').exists() or not accepted.exists():
-        pytest.skip('iquitos_v6_trial27 not in this checkout')
+        pytest.skip('iquitos_v6_trial29 not in this checkout')
     if not json.loads(accepted.read_text(encoding='utf-8')).get('dataset_verified'):
-        pytest.skip('iquitos_v6_trial27 is not verified')
+        pytest.skip('iquitos_v6_trial29 is not verified')
     schema = json.loads((DATASET / 'schema.json').read_text(encoding='utf-8'))
     schema['root_directory'] = str(DATASET)
     for name, entry in schema['buildings'].items():

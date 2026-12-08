@@ -16,7 +16,7 @@ import yaml
 from gymnasium import spaces
 
 ROOT = Path(__file__).resolve().parents[2]
-DATASET = ROOT / 'data/campaigns/iquitos_v6_trial27/dataset'
+DATASET = ROOT / 'data/campaigns/iquitos_v6_trial29/dataset'
 
 
 # --- finding 1: trip energy below the minimum SOC is unserved, not lost --------------------------------------
@@ -241,9 +241,9 @@ def _one_building_env(building='Building_2', steps=240, mode='physical'):
     dataset = DATASET
     accepted = dataset.parent / 'dataset_acceptance.json'   # a dataset still being built is not used
     if not (dataset / 'schema.json').exists() or not accepted.exists():
-        pytest.skip('iquitos_v6_trial27 not in this checkout')
+        pytest.skip('iquitos_v6_trial29 not in this checkout')
     if not json.loads(accepted.read_text(encoding='utf-8')).get('dataset_verified'):
-        pytest.skip('iquitos_v6_trial27 is not verified')
+        pytest.skip('iquitos_v6_trial29 is not verified')
     from citylearn.citylearn import CityLearnEnv
     schema = json.loads((dataset / 'schema.json').read_text(encoding='utf-8'))
     schema['root_directory'] = str(dataset)

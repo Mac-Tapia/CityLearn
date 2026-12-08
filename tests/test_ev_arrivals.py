@@ -10,7 +10,10 @@ pytest.importorskip("gymnasium")
 from citylearn.citylearn import CityLearnEnv
 
 
-SCHEMA_PATH = "data/datasets/citylearn_challenge_2022_phase_all_plus_evs/schema.json"
+# Relative to this file, not to the working directory: the suite also runs from the parent repository (its gate
+# runs CityLearn/tests), where "data/datasets/..." does not exist and the glob found no charger file.
+DATASET_DIR = Path(__file__).resolve().parents[1] / "data" / "datasets" / "citylearn_challenge_2022_phase_all_plus_evs"
+SCHEMA_PATH = str(DATASET_DIR / "schema.json")
 
 
 def _zero_actions(env: CityLearnEnv):
@@ -18,7 +21,7 @@ def _zero_actions(env: CityLearnEnv):
 
 
 def _find_transition(from_state: int):
-    for csv_path in glob("data/datasets/citylearn_challenge_2022_phase_all_plus_evs/charger_*_*.csv"):
+    for csv_path in sorted(glob(str(DATASET_DIR / "charger_*_*.csv"))):
         df = pd.read_csv(csv_path)
         for idx in range(len(df) - 1):
             if (

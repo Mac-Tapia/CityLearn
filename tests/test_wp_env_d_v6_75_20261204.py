@@ -5,7 +5,7 @@ Measured on iquitos_v6_trial15 E1, one year: the gross ``cost_peak_billing`` ter
 step emits min(debt, c x p_ref_i), the last step of the episode emits the rest, the debt over c x p_ref_i is a local
 observation, and the bill and KPIs keep settling the real month peak.
 
-Unit tests use synthetic series; the integration tests load the current dataset, iquitos_v6_trial27
+Unit tests use synthetic series; the integration tests load the current dataset, iquitos_v6_trial29
 (splits/train_2023; trial15 is retired), and are skipped when it is not in this checkout.
 """
 from __future__ import annotations
@@ -17,7 +17,7 @@ import numpy as np
 import pytest
 
 ROOT = Path(__file__).resolve().parents[2]
-DATASET = ROOT / 'data/campaigns/iquitos_v6_trial27'
+DATASET = ROOT / 'data/campaigns/iquitos_v6_trial29'
 TRAIN = DATASET / 'splits/train_2023/schema.json'
 STEPS, BUILDINGS, RATE = 24 * 14, 3, 40.0
 
@@ -141,7 +141,7 @@ def test_e_without_control_each_axis_keeps_its_weight_with_the_spread_charge(sce
 # --- (c) the debt is a local observation and returns to 0 on reset -----------------------------------------------
 def _v3_env(steps=48, scenario='E1'):
     if not TRAIN.exists():
-        pytest.skip('iquitos_v6_trial27 splits not in this checkout')
+        pytest.skip('iquitos_v6_trial29 splits not in this checkout')
     from citylearn.v3.environment import make_citylearn_v3_env
     return make_citylearn_v3_env(schema_path=TRAIN, scenario=scenario, seed=0, episode_time_steps=steps)
 

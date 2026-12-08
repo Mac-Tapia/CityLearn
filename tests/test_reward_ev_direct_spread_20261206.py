@@ -21,7 +21,7 @@ import pytest
 from citylearn.v3.reward import CityLearnV3MADRLRewardFunction
 
 ROOT = Path(__file__).resolve().parents[2]
-DATASET = ROOT / 'data/campaigns/iquitos_v6_trial27'
+DATASET = ROOT / 'data/campaigns/iquitos_v6_trial29'
 TRAIN = DATASET / 'splits/train_2023/schema.json'
 CLASSES = {'moto': {'kwh_per_km': 0.039, 'tailpipe_co2_kg_per_km': 0.0481}}
 SCHEMA = {'electric_vehicle_classes': CLASSES,
@@ -120,7 +120,7 @@ def test_a_building_without_the_direct_term_keeps_no_credit():
 # --- integration on the configured dataset ---------------------------------------------------------------------
 def _v3_env(steps=72, normalized=False):
     if not TRAIN.exists():
-        pytest.skip('iquitos_v6_trial27 splits not in this checkout')
+        pytest.skip('iquitos_v6_trial29 splits not in this checkout')
     from citylearn.v3.environment import make_citylearn_v3_env
     return make_citylearn_v3_env(schema_path=TRAIN, scenario='E1', seed=0, episode_time_steps=steps,
                                  normalize_observations=normalized)
@@ -158,7 +158,7 @@ def test_every_agent_observes_its_pending_credit_after_the_debt():
 def test_the_frozen_train_references_carry_the_credit_peak_and_a_bounded_global_term():
     normalizer = DATASET / 'normalizer.json'
     if not normalizer.exists():
-        pytest.skip('iquitos_v6_trial27 normalizer not in this checkout')
+        pytest.skip('iquitos_v6_trial29 normalizer not in this checkout')
     refs = json.loads(normalizer.read_text(encoding='utf-8'))['v3_references']
     peaks = refs['ev_direct_credit_peak']
     assert len(peaks) == 14 and all(p is not None and p > 0.0 for p in peaks)
