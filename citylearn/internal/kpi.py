@@ -16,6 +16,10 @@ class CityLearnKPIService:
     """Internal KPI/evaluation service for `CityLearnEnv`."""
 
     EV_DEPARTURE_WITHIN_TOLERANCE_DEFAULT = 0.05
+    # SPEC-016 D-V6-126 (factura_v26 pilot, 2026-12-08): a departure is met within the tolerance the online queue
+    # uses to release a vehicle as full (citylearn.v3.ev_queue.FULL_TOLERANCE, D-V6-90; float32 battery SOC). The
+    # former 1e-6 made success unreachable: 0 % over thousands of departures in every pilot attempt.
+    EV_DEPARTURE_MET_TOLERANCE = 1e-3
     LEGACY_COST_FUNCTIONS = {
         'all_time_peak_average',
         'annual_normalized_unserved_energy_total',
@@ -267,7 +271,7 @@ class CityLearnKPIService:
                     departures_within_tolerance += 1
                 deficit = max(target_soc - actual_soc, 0.0)
                 departure_deficit_sum += deficit
-                if deficit <= 1e-6:
+                if deficit <= self.EV_DEPARTURE_MET_TOLERANCE:
                     departures_met += 1
 
         success_rate = None if departures_total == 0 else departures_met / departures_total

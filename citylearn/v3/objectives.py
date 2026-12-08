@@ -549,7 +549,8 @@ def building_objective_kpi_rows(frame: pd.DataFrame) -> List[Dict[str, Any]]:
     return rows
 
 
-def service_measures(env, ev_departure_success_rate: Optional[float] = None) -> Dict[str, Any]:
+def service_measures(env, ev_departure_success_rate: Optional[float] = None,
+                     ev_served_ratio: Optional[float] = None) -> Dict[str, Any]:
     """Comfort and EV service of a run, the feasibility measures of the selection (SPEC-015 D-M3-23).
 
     ``discomfort_hot_proportion``: share of the occupied hours with a cooling set point in which the indoor air is
@@ -573,6 +574,10 @@ def service_measures(env, ev_departure_success_rate: Optional[float] = None) -> 
         else float(ev_departure_success_rate)
     return {"discomfort_hot_proportion": (hot / hours) if hours else None, "occupied_cooling_hours": hours,
             "ev_departure_success_rate": rate,
+            # SPEC-015 D-M3-64 (owner 2026-12-08): share of the arrived sessions the online queue served (D-V6-92);
+            # with the queue the policy decides whom it serves, so the selection checks it too.
+            "ev_served_ratio": None if ev_served_ratio is None or not np.isfinite(ev_served_ratio)
+            else float(ev_served_ratio),
             # Audit 2026-12-04: trip energy the vehicles could not take from their battery above the minimum SOC
             # (internal/runtime.py _endogenous_arrival); before, the SOC was clipped at 0 and that energy vanished.
             "ev_unserved_trip_kwh": float(sum(float(np.sum(getattr(b, "electric_vehicle_unserved_trip_kwh",
@@ -649,5 +654,6 @@ def evaluate_objectives(env) -> Dict[str, Any]:
         "building_axis_kpis": building_kpis,
         "building_objective_kpis": building_rows,
         "building_count": len(building_kpis),
-        "service": service_measures(citylearn_env, all_values.get("ev_departure_success_rate")),
+        "service": service_measures(citylearn_env, all_values.get("ev_departure_success_rate"),
+                                    all_values.get("ev_served_ratio")),
     }

@@ -1347,9 +1347,12 @@ def _stream_rewrite_csv_rows_lt_episode(
             tmp_path.unlink(missing_ok=True)
         return kept, fieldnames
     except Exception:
+        # SPEC-015 D-M3-14, total audit 2026-12-08 (high): a read error (Drive FUSE OSError, a corrupt line) was
+        # returned as 0 kept rows; the resumed segment then rewrote timeseries.csv and trace.csv with its own episodes
+        # only. The error now propagates so the resume stops instead of losing the earlier segments.
         if tmp_path.exists():
             tmp_path.unlink(missing_ok=True)
-        return 0, fieldnames
+        raise
 
 
 def _dedup_rows_keep_first(
@@ -7583,87 +7586,6 @@ def _csv_read_cache(schema_path: Optional[str]):
                 pass
 
 
-def _build_ev_sim_index(core) -> Dict[str, Dict[int, Tuple[float, float]]]:
-    """Build {ev_id: {t: (state, soc_arrival)}} from all charger simulations.
-
-    Replaces the O(n_evs × n_buildings × n_chargers) nested scan in
-    CityLearn's ``simulate_unconnected_ev_soc`` with a one-time O(T × C)
-    build and O(1) per-step per-EV lookup.  Only call after env init.
-    """
-    ev_presence: Dict[str, Dict[int, Tuple[float, float]]] = {}
-    _nan = float("nan")
-    for building in getattr(core, "buildings", []):
-        for charger in getattr(building, "electric_vehicle_chargers", None) or []:
-            sim = charger.charger_simulation
-            ev_id_arr = sim.electric_vehicle_id
-            state_arr = sim.electric_vehicle_charger_state
-            soc_arr = sim.electric_vehicle_estimated_soc_arrival
-            n_ev = len(ev_id_arr)
-            n_st = len(state_arr)
-            n_soc = len(soc_arr)
-            for t_c in range(n_ev):
-                ev_id = ev_id_arr[t_c]
-                if not isinstance(ev_id, str) or not ev_id or ev_id == "NONE":
-                    continue
-                state_v = float(state_arr[t_c]) if t_c < n_st else _nan
-                soc_v = float(soc_arr[t_c]) if t_c < n_soc else _nan
-                if ev_id not in ev_presence:
-                    ev_presence[ev_id] = {}
-                ev_presence[ev_id][t_c] = (state_v, soc_v)
-    return ev_presence
-
-
-def _install_ev_sim_fast_patch(core) -> bool:
-    """Monkey-patch runtime_service.simulate_unconnected_ev_soc with O(1) version.
-
-    Returns True if patch was installed, False if env has no EV runtime to patch.
-    """
-    runtime = getattr(core, "_runtime_service", None)
-    if runtime is None or not hasattr(runtime, "simulate_unconnected_ev_soc"):
-        return False
-    ev_index = _build_ev_sim_index(core)
-    _nan = float("nan")
-
-    def _fast_simulate_unconnected_ev_soc(self):
-        env = self.env
-        rs = getattr(env, "_ev_drift_random_state", None)
-        if rs is None:
-            episode_idx = int(getattr(getattr(env, "episode_tracker", None), "episode", 0))
-            rs = np.random.default_rng(int(env.random_seed) + episode_idx)
-            env._ev_drift_random_state = rs
-        t = env.time_step
-        if t + 1 >= env.episode_tracker.episode_time_steps:
-            return
-        drift_std = self._ev_unconnected_drift_std(env.seconds_per_time_step)
-        for ev in env.electric_vehicles:
-            ev_id = ev.name
-            ev_idx = ev_index.get(ev_id)
-            found = False
-            if ev_idx is not None:
-                curr = ev_idx.get(t)
-                nxt = ev_idx.get(t + 1)
-                if curr is not None and curr[0] == 1:
-                    found = True
-                elif nxt is not None and nxt[0] == 1:
-                    curr_state = curr[0] if curr is not None else _nan
-                    if curr_state != 1:
-                        found = True
-                        is_incoming = curr is not None and curr[0] == 2
-                        if is_incoming and curr is not None:
-                            soc = curr[1]
-                        else:
-                            soc = nxt[1]
-                        if np.isfinite(soc) and 0.0 <= soc <= 1.0:
-                            ev.battery.force_set_soc(soc)
-            if not found and t > 0:
-                last_soc = float(ev.battery.soc[t - 1])
-                variability = float(np.clip(rs.normal(1.0, drift_std), 0.6, 1.4))
-                ev.battery.force_set_soc(float(np.clip(last_soc * variability, 0.0, 1.0)))
-
-    runtime.simulate_unconnected_ev_soc = types.MethodType(_fast_simulate_unconnected_ev_soc, runtime)
-    return True
-
-
 def _first_space_dimension(space: Any) -> int:
     """Return the leading dimension for a non-scalar Gym space."""
     shape = space.shape
@@ -8030,8 +7952,9 @@ class CityLearnV3BackendAdapter:
         self._reset_reward_accumulators()
         self.reward_metadata = self._reward_metadata()
         self.normalization_metadata = self._normalization_metadata()
-        # Install O(1) EV simulation lookup (replaces O(n_evs×n_buildings×n_chargers) scan)
-        _install_ev_sim_fast_patch(self._cached_core_env)
+        # SPEC-015 D-M3-61 (total audit 2026-12-08, critical): the adapter used to replace the runtime's
+        # simulate_unconnected_ev_soc with a CSV lookup that skipped the endogenous trip (SPEC-016 D-V6-41) and the
+        # served-trip record (D-V6-97); the environment's own EV simulation now runs unchanged.
         # Resume offset applied INSIDE the constructor so it also runs in HAPPO's
         # SubprocVecEnv worker processes (where the live_progress/CSV-writing adapter
         # actually lives). Single-process backends (MATD3/MAAC) can also use it.
@@ -8707,7 +8630,11 @@ class CityLearnV3BackendAdapter:
         episode = int(self.global_step // episode_length)
         episode_step = int(self.global_step % episode_length)
         citylearn_env = self._core_env()
-        time_step = int(getattr(citylearn_env, "time_step", self.global_step))
+        # SPEC-015 D-M3-57 (factura_v26 pilot, 2026-12-08): CityLearn advances env.time_step at the end of step()
+        # (runtime.next_time_step), so the hour just simulated is time_step - 1. Reading time_step itself took the
+        # next, not yet simulated hour and left grid import, EV charge and SOC at 0 in the trace and the timeseries.
+        current = getattr(citylearn_env, "time_step", None)
+        time_step = episode_step if current is None else max(int(current) - 1, 0)
         reward_values = [_as_float(rewards.get(agent)) for agent in self.agents]
         reward_values = [value for value in reward_values if value is not None]
         all_done = bool(all(dones.values())) if dones else False

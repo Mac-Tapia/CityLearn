@@ -11,6 +11,10 @@ if str(SCRIPTS_DIR) not in sys.path:
 
 import citylearn_v3_training_common as common
 
+# Total audit 2026-12-08 (high): since SPEC-016 D-V6-117 the adapter needs an explicit schema; these cases built it
+# without one and failed with ValueError, unseen because no gate ran CityLearn/tests. The local sample schema is used.
+SCHEMA = str(Path(__file__).resolve().parents[1] / "data" / "datasets" / "baeda_3dem" / "schema.json")
+
 
 def _make_timeseries_row(global_step: int, episode_time_steps: int) -> dict:
     ep = global_step // episode_time_steps
@@ -68,6 +72,7 @@ def test_schema_growth_triggers_full_rewrite(job_dir):
     root, data, live = job_dir
     ts_path = data / "timeseries.csv"
     adapter = common.CityLearnV3BackendAdapter(
+        schema_path=SCHEMA,
         scenario="E1",
         seed=0,
         episode_time_steps=4,
@@ -90,7 +95,7 @@ def test_schema_growth_triggers_full_rewrite(job_dir):
 def test_preload_truncates_partial_episode(job_dir):
     root, data, live = job_dir
     ts_path = data / "timeseries.csv"
-    ep_steps = 8760
+    ep_steps = 720   # within the 2928-step window of the sample schema (row counting only)
     rows = []
     for ep in range(3):
         rows.extend(_episode_rows(ep, ep_steps))
@@ -98,6 +103,7 @@ def test_preload_truncates_partial_episode(job_dir):
     common.write_csv(ts_path, [{**r, "reward_mean": -0.5} for r in rows])
 
     adapter = common.CityLearnV3BackendAdapter(
+        schema_path=SCHEMA,
         scenario="E1",
         seed=0,
         episode_time_steps=ep_steps,
@@ -119,6 +125,7 @@ def test_fifty_episode_integrity_via_incremental_flush(job_dir):
     n_episodes = 50
 
     adapter = common.CityLearnV3BackendAdapter(
+        schema_path=SCHEMA,
         scenario="E1",
         seed=0,
         episode_time_steps=ep_steps,
@@ -148,6 +155,7 @@ def test_resume_continues_fifty_episode_file(job_dir):
 
     # Phase 1: train 0..29, flush each episode.
     adapter1 = common.CityLearnV3BackendAdapter(
+        schema_path=SCHEMA,
         scenario="E1",
         seed=0,
         episode_time_steps=ep_steps,
@@ -160,6 +168,7 @@ def test_resume_continues_fifty_episode_file(job_dir):
 
     # Phase 2: resume from ep 30.
     adapter2 = common.CityLearnV3BackendAdapter(
+        schema_path=SCHEMA,
         scenario="E1",
         seed=0,
         episode_time_steps=ep_steps,
@@ -186,6 +195,7 @@ def test_resume_continues_fifty_episode_file(job_dir):
 def test_preload_empty_when_no_prior_csv(job_dir):
     _, _, live = job_dir
     adapter = common.CityLearnV3BackendAdapter(
+        schema_path=SCHEMA,
         scenario="E1",
         seed=0,
         episode_time_steps=4,
@@ -201,6 +211,7 @@ def test_preload_advances_global_step_without_csv(job_dir):
     """Checkpoint resume may have completed_episodes>0 but no CSV yet (first incremental run)."""
     _, _, live = job_dir
     adapter = common.CityLearnV3BackendAdapter(
+        schema_path=SCHEMA,
         scenario="E1",
         seed=0,
         episode_time_steps=4,
@@ -220,7 +231,7 @@ def test_constructor_resume_offset_applies_in_worker(job_dir):
     """
     _, data, live = job_dir
     ts_path = data / "timeseries.csv"
-    ep_steps = 8760
+    ep_steps = 720   # within the 2928-step window of the sample schema (row counting only)
     # Prior incremental CSV with 18 completed episodes (as written by a previous run).
     prior = []
     for ep in range(18):
@@ -228,6 +239,7 @@ def test_constructor_resume_offset_applies_in_worker(job_dir):
     common.write_csv(ts_path, [{**r, "reward_mean": -0.5} for r in prior])
 
     adapter = common.CityLearnV3BackendAdapter(
+        schema_path=SCHEMA,
         scenario="E1",
         seed=0,
         episode_time_steps=ep_steps,
@@ -244,6 +256,7 @@ def test_constructor_resume_offset_applies_in_worker(job_dir):
 def test_constructor_no_offset_when_zero(job_dir):
     _, _, live = job_dir
     adapter = common.CityLearnV3BackendAdapter(
+        schema_path=SCHEMA,
         scenario="E1",
         seed=0,
         episode_time_steps=4,
@@ -271,6 +284,7 @@ def test_vec_env_wrappers_propagate_resume_offset(job_dir, env_cls_name, algorit
     env_cls = getattr(common, env_cls_name)
     ep_steps = 4
     env = env_cls(
+        schema_path=SCHEMA,
         scenario="E1",
         seed=0,
         episode_time_steps=ep_steps,
@@ -319,7 +333,7 @@ def test_preload_dedups_polluted_timeseries(job_dir):
     """
     root, data, live = job_dir
     ts_path = data / "timeseries.csv"
-    ep_steps = 8760
+    ep_steps = 720   # within the 2928-step window of the sample schema (row counting only)
     rows = []
     for ep in range(5):
         rows.extend(_episode_rows(ep, ep_steps))
@@ -329,6 +343,7 @@ def test_preload_dedups_polluted_timeseries(job_dir):
     common.write_csv(ts_path, [{**r, "reward_mean": -0.5} for r in rows])
 
     adapter = common.CityLearnV3BackendAdapter(
+        schema_path=SCHEMA,
         scenario="E1",
         seed=0,
         episode_time_steps=ep_steps,
@@ -381,3 +396,20 @@ def test_discover_prefers_csv_when_live_progress_reset(tmp_path):
     assert plan["completed_episodes_csv"] == 18
     assert plan["completed_episodes_live"] == 1
     assert plan["remaining_episodes"] == 32
+
+
+def test_a_read_error_during_the_resume_filter_propagates(tmp_path, monkeypatch):
+    """Total audit 2026-12-08 (high): an unreadable incremental CSV no longer counts as an empty history."""
+    path = tmp_path / "timeseries.csv"
+    common.write_csv(path, _episode_rows(0, 4) + _episode_rows(1, 4))
+    original = Path.open
+
+    def failing(self, *args, **kwargs):
+        if self == path and "r" in (args[0] if args else kwargs.get("mode", "r")):
+            raise OSError("Drive FUSE read error")
+        return original(self, *args, **kwargs)
+    monkeypatch.setattr(Path, "open", failing)
+    with pytest.raises(OSError, match="Drive FUSE"):
+        common._stream_rewrite_csv_rows_lt_episode(path, completed_episodes=1, dedup_keys=("episode", "episode_step"))
+    monkeypatch.setattr(Path, "open", original)
+    assert len(common.read_csv_rows(path)) == 8          # the history is untouched

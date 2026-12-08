@@ -87,7 +87,10 @@ def test_the_bounds_gate_accepts_physical_limits_and_declared_buildings_only(tmp
     assert report['undeclared'] == {'7': ['envelope_w_m2k']}
     assert report['bounds_sources']['envelope_w_m2k']['source']
     declared = tmp_path / 'decisions.yaml'
-    declared.write_text("buildings:\n  7: {parameters: [envelope_w_m2k], reason: test}\n", encoding='utf-8')
+    # Total audit 2026-12-08 (SPEC-016 D-V6-129): a declaration covers only the side it names.
+    declared.write_text("buildings:\n  7: {parameters: [envelope_w_m2k], bound: low, reason: test}\n", encoding='utf-8')
+    assert bf.thermal_bounds_gate(calibration, tmp_path, declared) is False
+    declared.write_text("buildings:\n  7: {parameters: [envelope_w_m2k], bound: high, reason: test}\n", encoding='utf-8')
     assert bf.thermal_bounds_gate(calibration, tmp_path, declared) is True
 
 

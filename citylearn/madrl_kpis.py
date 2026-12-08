@@ -108,8 +108,8 @@ CITYLEARN_V2_KPI_GROUPS: Mapping[str, Mapping[str, tuple[str, ...]]] = {
             "district_energy_grid_daily_average_export_delta_kwh",
         ),
         "peak_average": (
-            "district_energy_grid_shape_quality_peak_all_time_average_to_baseline_ratio",
             "district_energy_grid_shape_quality_peak_daily_average_to_baseline_ratio",
+            "district_energy_grid_shape_quality_peak_all_time_average_to_baseline_ratio",
         ),
         "ramping_average": (
             "district_energy_grid_shape_quality_ramping_average_to_baseline_ratio",
@@ -273,8 +273,8 @@ CITYLEARN_V2_KPI_GROUPS: Mapping[str, Mapping[str, tuple[str, ...]]] = {
             "district_cost_daily_average_delta_eur",
         ),
         "cost_peak_average": (
-            "district_energy_grid_shape_quality_peak_all_time_average_to_baseline_ratio",
             "district_energy_grid_shape_quality_peak_daily_average_to_baseline_ratio",
+            "district_energy_grid_shape_quality_peak_all_time_average_to_baseline_ratio",
         ),
         "cost_ramping_average": (
             "district_energy_grid_shape_quality_ramping_average_to_baseline_ratio",
@@ -414,7 +414,13 @@ def _extract_value(df: pd.DataFrame, names: Iterable[str], *, prefer_district: b
     if rows.empty:
         return None
 
-    return _finite_mean(rows["value"].to_numpy(dtype=float))
+    # SPEC-015 D-M3-62 (total audit 2026-12-08): the names are a preference list; the first one present gives the
+    # value. Averaging different names gave (total + daily)/2 for the *_delta KPIs and mixed daily and all-time peaks.
+    for name in names:
+        chosen = rows[rows["cost_function"] == name]
+        if not chosen.empty:
+            return _finite_mean(chosen["value"].to_numpy(dtype=float))
+    return None
 
 
 def _extract_group_values(df: pd.DataFrame, groups: Mapping[str, Mapping[str, tuple[str, ...]]]) -> Dict[str, float]:
