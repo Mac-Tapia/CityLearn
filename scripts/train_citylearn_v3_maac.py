@@ -105,6 +105,13 @@ def parse_args():
             "from live_progress/checkpoints never runs with this flag."
         ),
     )
+    # SPEC-015 D-M3-69: confirm and sensitivity start from the networks of the frozen HPO configuration.
+    parser.add_argument(
+        "--init-weights-from",
+        dest="init_weights_from",
+        default=None,
+        help="Episode checkpoint (resume folder or its parent) whose network weights start this run.",
+    )
     return parser.parse_args()
 
 
@@ -433,6 +440,14 @@ def main() -> int:
         model.niter = int(counters["niter"])
         exact_resume_info = {**common, "networks": restored_networks, "buffer": indices, "t": t,
                              "niter": model.niter}
+    elif getattr(args, "init_weights_from", None):
+        # SPEC-015 D-M3-69: start from the networks of the frozen HPO configuration (fresh optimizers and replay)
+        initial_weights_info = episode_resume.install_initial_weights(
+            maac_exact_resume.model_modules(model),
+            episode_resume.load_initial_weights(args.init_weights_from, algorithm="MAAC"))
+        exact_resume_info = {"initial_weights": {**initial_weights_info, "decision": "D-M3-69"}}
+        print(f"[maac] initial weights from {initial_weights_info['source']} "
+              f"(episode {initial_weights_info['source_episode']})", flush=True)
     # Width of each one-hot action block, so a chunk stores level indices (D-M3-9 grid: LEVELS per equipment;
     # discrete modes: one block of the whole width).
     replay_action_levels = None

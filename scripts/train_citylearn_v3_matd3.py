@@ -85,6 +85,9 @@ def parse_args():
     # SPEC-015 D-M3-14: continue an interrupted attempt from its last episode checkpoint, exactly.
     parser.add_argument(RESUME_FLAG, dest="resume_exact", action="store_true",
                         help="Resume exactly from <output_dir>/resume/manifest.json (never the heuristic resume).")
+    # SPEC-015 D-M3-69: confirm and sensitivity start from the networks of the frozen HPO configuration.
+    parser.add_argument("--init-weights-from", dest="init_weights_from", default=None,
+                        help="Episode checkpoint (resume folder or its parent) whose network weights start this run.")
     return parser.parse_args()
 
 
@@ -425,6 +428,7 @@ def main() -> int:
         env.adapter.clear_records()
     episode_resume.register_state_provider(exact.ADAPTER_PROVIDER, *exact.adapter_state_provider(env.adapter))
     exact_resume_info = None
+    initial_weights_info = None
     if exact_checkpoint is not None:
         # Order: the env resets (they move the env and may draw from global generators), then weights,
         # replay and counters, then optimizers, providers and, last, the RNG states (restore_common).
@@ -449,6 +453,13 @@ def main() -> int:
     else:
         exact_episode = 0
         chunk_sizes = []
+        if getattr(args, "init_weights_from", None):
+            # SPEC-015 D-M3-69: start from the networks of the frozen HPO configuration (fresh optimizers and replay)
+            initial_weights_info = episode_resume.install_initial_weights(
+                exact.policy_modules(runner),
+                episode_resume.load_initial_weights(args.init_weights_from, algorithm=exact.ALGORITHM))
+            print(f"[matd3] initial weights from {initial_weights_info['source']} "
+                  f"(episode {initial_weights_info['source_episode']})", flush=True)
     # Episode checkpoints are written unless the legacy heuristic resume drives this run (its episode
     # numbering and warm-up are not an uninterrupted run's).
     write_exact_checkpoints = not matd3_resuming
@@ -508,6 +519,8 @@ def main() -> int:
     }
     if exact_resume_info is not None:
         hyperparameters["exact_resume"] = {**exact_resume_info, "decision": "D-M3-14"}
+    if initial_weights_info is not None:
+        hyperparameters["initial_weights"] = {**initial_weights_info, "decision": "D-M3-69"}
 
     heartbeat_stop = None
     heartbeat_thread = None

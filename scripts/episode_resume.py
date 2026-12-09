@@ -446,3 +446,44 @@ def checkpoint_episode(output_dir: Path) -> Optional[int]:
     """Episodes a verified manifest records, without loading the state (None when there is none)."""
     manifest = _read_manifest(resume_root(output_dir))
     return None if manifest is None else int(manifest['episode'])
+
+
+# SPEC-015 D-M3-69 (owner 2026-12-08, «continuar los pesos»): confirm and sensitivity start from the network weights
+# of the retained final checkpoint of the frozen HPO configuration, not from zero. Only the networks are taken; the
+# optimizers, the replay memory, the counters and the random generators start fresh with the attempt's own seed, so
+# the attempt is a new run that continues the selected policy. An exact resume of the attempt itself (its own
+# checkpoint) always takes precedence over these initial weights.
+INIT_FLAG = '--init-weights-from'
+
+
+def load_initial_weights(path, *, algorithm: str) -> Dict[str, Any]:
+    """The verified network weights of an episode checkpoint: ``path`` is its ``resume`` folder or its parent."""
+    root = Path(path)
+    if not (root/MANIFEST).is_file() and (root/RESUME_DIR/MANIFEST).is_file():
+        root = root/RESUME_DIR
+    manifest = _read_manifest(root)
+    if manifest is None:
+        raise EpisodeResumeError(f'{root}: no episode checkpoint to take the initial weights from')
+    if manifest.get('algorithm') != str(algorithm).upper():
+        raise EpisodeResumeError(f'checkpoint of {manifest.get("algorithm")} cannot initialize {algorithm}')
+    state_path = root/manifest['state']['path']
+    if not state_path.is_file() or _sha256(state_path) != manifest['state']['sha256']:
+        raise EpisodeResumeError(f'{state_path} is missing or changed after its checkpoint was recorded')
+    state = torch.load(state_path, map_location='cpu', weights_only=False)
+    if state.get('schema') != SCHEMA or int(state.get('episode', -1)) != int(manifest['episode']):
+        raise EpisodeResumeError('the checkpoint state does not match its manifest')
+    return {'modules': state['modules'], 'algorithm': manifest['algorithm'], 'episode': int(manifest['episode']),
+            'source': str(root), 'state_sha256': manifest['state']['sha256']}
+
+
+def install_initial_weights(modules: Mapping[str, Any], initial: Mapping[str, Any]) -> Dict[str, Any]:
+    """Load ``initial['modules']`` into the live networks (strict: same names and shapes) and return the record."""
+    stored = initial['modules']
+    if set(modules) != set(stored):
+        raise EpisodeResumeError(f'initial weights name networks {sorted(stored)} but the live policy has '
+                                 f'{sorted(modules)}')
+    for name, module in modules.items():
+        if hasattr(module, 'load_state_dict'):
+            module.load_state_dict(stored[name])
+    return {'source': initial['source'], 'state_sha256': initial['state_sha256'],
+            'source_episode': int(initial['episode']), 'networks': sorted(stored)}

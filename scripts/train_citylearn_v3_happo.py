@@ -116,6 +116,13 @@ def parse_args():
         help="SPEC-015 D-M3-14: continue an interrupted attempt from its verified episode checkpoint "
         "(<output-dir>/resume/manifest.json) with the exact state it had; fails closed without one.",
     )
+    # SPEC-015 D-M3-69: confirm and sensitivity start from the networks of the frozen HPO configuration.
+    parser.add_argument(
+        "--init-weights-from",
+        dest="init_weights_from",
+        default=None,
+        help="Episode checkpoint (resume folder or its parent) whose network weights start this run.",
+    )
     return parser.parse_args()
 
 
@@ -454,6 +461,15 @@ def main() -> int:
         exact_resume_info["restored"] = install_exact_resume(runner, exact_checkpoint,
                                                              fragments_per_episode=fragments)
         exact_resume_info["notes"] = interval_notes(algo_args, exact_offset*fragments)
+    elif getattr(args, "init_weights_from", None):
+        # SPEC-015 D-M3-69: start from the networks of the frozen HPO configuration (fresh optimizers and rollouts)
+        import happo_exact_resume as _happo_exact
+        initial_weights_info = episode_resume.install_initial_weights(
+            _happo_exact.modules_of(runner),
+            episode_resume.load_initial_weights(args.init_weights_from, algorithm=_happo_exact.ALGORITHM))
+        exact_resume_info["initial_weights"] = {**initial_weights_info, "decision": "D-M3-69"}
+        print(f"[happo] initial weights from {initial_weights_info['source']} "
+              f"(episode {initial_weights_info['source_episode']})", flush=True)
     if not resume_plan.get("active") and rollout_threads == 1:
         install_episode_checkpoints(runner, output_dir, start_episode=exact_offset,
                                     target_episodes=configured_episodes, fingerprint=exact_fingerprint,
