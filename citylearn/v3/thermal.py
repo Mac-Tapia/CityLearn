@@ -320,6 +320,21 @@ class ISO13790Building(DynamicsBuilding):
     def _update_dynamics_input(self):
         """The 5R1C model reads its drivers directly at the current time step."""
 
+    def reset_dynamic_variables(self):
+        """Also restore the indoor relative humidity that ``update_indoor_dry_bulb_temperature`` overwrites.
+
+        SPEC-015 D-M3-14 (factura_v27 pilot, 2026-12-11): the core restores the demands and the temperature only.
+        With full-year episodes every reset revisits the same hours, so the first observation of an episode read the
+        humidity the previous episode left, and a resumed attempt (a new process) read the CSV value instead.
+        """
+        super().reset_dynamic_variables()
+        sim = self.energy_simulation
+        humidity = getattr(sim, 'indoor_relative_humidity', None)
+        uncontrolled = getattr(sim, 'indoor_relative_humidity_without_control', None)
+        if humidity is not None and uncontrolled is not None:
+            end = self.episode_tracker.episode_time_steps
+            humidity[0:end] = uncontrolled.copy()[0:end]
+
     def update_cooling_demand(self, action: float):
         if ('cooling_device' in self.active_actions or 'cooling_or_heating_device' in self.active_actions) \
                 and self.simulate_dynamics:
