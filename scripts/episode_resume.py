@@ -20,10 +20,12 @@ checkpoint raises ``EpisodeResumeError``: the attempt never continues from an un
 """
 from __future__ import annotations
 
+import gzip
 import hashlib
 import io
 import json
 import os
+import shutil
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
@@ -236,9 +238,13 @@ def rewind_artifacts_to_checkpoint(output_dir: Path) -> Dict[str, List[str]]:
     if manifest is None:
         raise EpisodeResumeError(f'no checkpoint to rewind to in {output_dir}')
     recorded = manifest.get('artifacts') or {}
-    report = {'truncated': [], 'removed': [], 'rewritten': []}
+    report = {'truncated': [], 'removed': [], 'rewritten': [], 'decompressed': []}
     for relative, entry in recorded.items():
         path = output_dir/relative
+        # SPEC-015 D-M3-70: a session cut after the finished attempt compressed its trace and before completion.json
+        # resumes from the last checkpoint, which recorded the plain file: it is decompressed back, then cut as usual.
+        if not path.is_file() and _restore_gzip_sibling(path):
+            report['decompressed'].append(relative)
         if not path.is_file():
             raise EpisodeResumeError(f'{path} existed at the checkpoint and is missing')
         size = path.stat().st_size
@@ -256,6 +262,23 @@ def rewind_artifacts_to_checkpoint(output_dir: Path) -> Dict[str, List[str]]:
             path.unlink()
             report['removed'].append(path.relative_to(output_dir).as_posix())
     return report
+
+
+def _restore_gzip_sibling(path: Path) -> bool:
+    """Write ``path`` back from ``path.gz`` (SPEC-015 D-M3-70), through a temporary sibling; drop the archive after."""
+    packed = path.with_name(path.name + '.gz')
+    if not packed.is_file():
+        return False
+    staging = path.with_name(f'{path.name}.{os.getpid()}.restore.tmp')
+    try:
+        with gzip.open(packed, 'rb') as source, open(staging, 'wb') as plain:
+            shutil.copyfileobj(source, plain, 1 << 20)
+        os.replace(staging, path)
+    finally:
+        if staging.exists():
+            staging.unlink()
+    packed.unlink()
+    return True
 
 
 def clear_episode_checkpoints(output_dir: Path) -> None:

@@ -19,6 +19,8 @@ from citylearn_v3_training_common import (  # noqa: E402
     _episode_summaries,
     _write_training_figures_and_tables,
     ensure_artifact_layout,
+    open_csv_text,
+    trace_file,
 )
 
 
@@ -26,7 +28,7 @@ def _read_csv(path: Path) -> List[Dict[str, object]]:
     if not path.is_file():
         return []
 
-    with path.open("r", encoding="utf-8", newline="") as file:
+    with open_csv_text(path) as file:   # SPEC-015 D-M3-70: a finished trace is trace.csv.gz
         return [dict(row) for row in csv.DictReader(file)]
 
 
@@ -44,7 +46,8 @@ def regenerate(run_dir: Path) -> Dict[str, object]:
     report = results.get("citylearn_v3_report", results)
     report = report if isinstance(report, dict) else {}
     timeseries_rows = _read_csv(data_dir / "timeseries.csv") or _read_csv(run_dir / "timeseries.csv")
-    trace_rows = _read_csv(data_dir / "trace.csv") or _read_csv(run_dir / "trace.csv")
+    trace_path = trace_file(data_dir) or trace_file(run_dir)
+    trace_rows = _read_csv(trace_path) if trace_path is not None else []
     episode_summaries = _episode_summaries(timeseries_rows)
     checkpoints = _checkpoint_files(run_dir, dirs["checkpoints"])
     return _write_training_figures_and_tables(

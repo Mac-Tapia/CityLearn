@@ -12,6 +12,7 @@ from __future__ import annotations
 import argparse
 import contextlib
 import csv
+import gzip
 import hashlib
 import importlib
 import itertools
@@ -1220,13 +1221,21 @@ def _decoded_csv_rows(path: Path) -> List[Dict[str, Any]]:
     return [{key: decode_csv_cell(value) for key, value in row.items()} for row in read_csv_rows(path)]
 
 
+def open_csv_text(path: Path):
+    """Open a CSV for reading as text; a ``.gz`` file is read through gzip (SPEC-015 D-M3-70)."""
+    path = Path(path)
+    if path.suffix == GZIP_SUFFIX:
+        return gzip.open(path, "rt", newline="", encoding="utf-8")
+    return path.open("r", newline="", encoding="utf-8")
+
+
 def read_csv_rows(path: Path) -> List[Dict[str, Any]]:
     """Read a CSV written by write_csv back into a list of dict rows (values as str)."""
     path = Path(path)
     if not path.is_file():
         return []
     try:
-        with path.open("r", newline="", encoding="utf-8") as file:
+        with open_csv_text(path) as file:
             return [dict(row) for row in csv.DictReader(file)]
     except Exception:
         return []
@@ -1237,7 +1246,7 @@ def iter_decoded_csv_rows(path: Path):
     path = Path(path)
     if not path.is_file():
         return
-    with path.open("r", newline="", encoding="utf-8") as file:
+    with open_csv_text(path) as file:
         for row in csv.DictReader(file):
             yield {key: decode_csv_cell(value) for key, value in row.items()}
 
@@ -1247,8 +1256,91 @@ def count_csv_rows(path: Path) -> int:
     path = Path(path)
     if not path.is_file():
         return 0
-    with path.open("r", newline="", encoding="utf-8") as file:
+    with open_csv_text(path) as file:
         return max(0, sum(1 for _ in csv.reader(file)) - 1)
+
+
+# SPEC-015 D-M3-70 (owner 2026-12-12, «comprime trace.csv y conserva todo»): the step trace of a finished attempt is
+# kept whole, compressed with gzip. It held one row per building and step with 263 columns, about 103 MB per 8760-step
+# episode; the factura_v27 screening on the Colab H100 lost 0.44 GiB of local disk a minute and the campaign's traces
+# came to about 550 GiB, against 224 GiB of disk. gzip level 6 measured 7.1:1 on a factura_v26 trace. The trace is
+# written plain while the attempt trains, because an exact resume cuts it back to its checkpoint size.
+GZIP_SUFFIX = ".gz"
+TRACE_GZIP_LEVEL = 6
+TRACE_COMPRESSION_RECORD = "trace_compression.json"
+_COPY_CHUNK = 1 << 20
+
+
+def trace_file(directory: Path, name: str = "trace.csv") -> Optional[Path]:
+    """The trace of a run directory: the plain CSV while it trains, its ``.gz`` once compressed, else None."""
+    plain = Path(directory) / name
+    if plain.is_file():
+        return plain
+    packed = plain.with_name(plain.name + GZIP_SUFFIX)
+    return packed if packed.is_file() else None
+
+
+def compress_trace_file(path: Path) -> Dict[str, Any]:
+    """Replace ``path`` by ``path.gz`` holding the same bytes, verified before the plain file is removed.
+
+    The sha256 of the plain bytes is taken while compressing and again from the decompressed copy; only when both
+    match is the copy published (atomic rename) and the plain file deleted. The record goes to
+    ``trace_compression.json`` beside it, so the archive states the plain size, rows and digest it stands for.
+    """
+    path = Path(path)
+    target = path.with_name(path.name + GZIP_SUFFIX)
+    staging = path.with_name(f"{target.name}.{os.getpid()}.{time.time_ns()}.tmp")
+    plain_digest, plain_size, rows = hashlib.sha256(), 0, 0
+    try:
+        with path.open("rb") as source, gzip.open(staging, "wb", compresslevel=TRACE_GZIP_LEVEL) as packed:
+            for block in iter(lambda: source.read(_COPY_CHUNK), b""):
+                plain_digest.update(block)
+                plain_size += len(block)
+                rows += block.count(b"\n")
+                packed.write(block)
+        check = hashlib.sha256()
+        with gzip.open(staging, "rb") as packed:
+            for block in iter(lambda: packed.read(_COPY_CHUNK), b""):
+                check.update(block)
+        if check.hexdigest() != plain_digest.hexdigest():
+            raise OSError(f"{staging}: decompressed bytes differ from {path}")
+        fsync_file(staging)
+        staging.replace(target)
+    finally:
+        if staging.exists():
+            staging.unlink(missing_ok=True)
+    record = {"file": target.name, "source": path.name, "format": "gzip", "level": TRACE_GZIP_LEVEL,
+              "plain_bytes": plain_size, "plain_sha256": plain_digest.hexdigest(), "lines": rows,
+              "compressed_bytes": target.stat().st_size, "decision": "SPEC-015 D-M3-70"}
+    record_path = path.parent / TRACE_COMPRESSION_RECORD
+    try:
+        records = json.loads(record_path.read_text(encoding="utf-8")) if record_path.is_file() else []
+    except (OSError, ValueError):
+        records = []
+    records = [r for r in records if isinstance(r, dict) and r.get("file") != target.name] + [record]
+    from uc3m.application.training.persistence import write_json_atomic
+    write_json_atomic(record_path, records)
+    path.unlink()
+    return record
+
+
+def restore_compressed_trace(path: Path) -> bool:
+    """Bring back the plain ``path`` from ``path.gz`` (an exact resume cut after the compression). Idempotent."""
+    path = Path(path)
+    packed = path.with_name(path.name + GZIP_SUFFIX)
+    if path.is_file() or not packed.is_file():
+        return False
+    staging = path.with_name(f"{path.name}.{os.getpid()}.{time.time_ns()}.tmp")
+    try:
+        with gzip.open(packed, "rb") as source, staging.open("wb") as plain:
+            shutil.copyfileobj(source, plain, _COPY_CHUNK)
+        fsync_file(staging)
+        staging.replace(path)
+    finally:
+        if staging.exists():
+            staging.unlink(missing_ok=True)
+    packed.unlink()
+    return True
 
 
 # Unwritten trace rows an adapter may hold before it appends them to data/trace.csv (D-M3-20): ~0.5 GiB of
@@ -7348,10 +7440,28 @@ def write_training_artifacts(
     if adapter_completed is not None and adapter_completed > recorded_episodes:
         recorded_episodes = int(adapter_completed)
 
-    if is_salvage and job_counts_as_launcher_complete(
+    salvage_kept = is_salvage and job_counts_as_launcher_complete(
         output_dir,
         target_episodes=target_episodes,
-    ):
+    )
+    # SPEC-015 D-M3-70: an attempt that completes here has its trace compressed once every reader below is done;
+    # results.json names the archive it will hold. A salvage or an unfinished attempt keeps the plain trace, which an
+    # exact resume cuts back to its checkpoint.
+    compress_trace = (
+        not salvage_kept
+        and target_episodes is not None
+        and recorded_episodes >= int(target_episodes)
+        and _checkpoint_exists_for_algorithm(output_dir, algorithm)
+    )
+    if compress_trace:
+        results["trace_csv"] = str(trace_path.with_name(trace_path.name + GZIP_SUFFIX))
+        if write_root_trace:
+            results["trace_csv_root"] = str(root_trace_path.with_name(root_trace_path.name + GZIP_SUFFIX))
+        results["trace_compression"] = {"format": "gzip", "level": TRACE_GZIP_LEVEL,
+                                        "record": str(data_dir / TRACE_COMPRESSION_RECORD),
+                                        "decision": "SPEC-015 D-M3-70"}
+
+    if salvage_kept:
         salvage_path = data_dir / "results_salvage.json"
         root_salvage_path = output_dir / "results_salvage.json"
         _write_json_mirrors([salvage_path, root_salvage_path], results)
@@ -7388,6 +7498,10 @@ def write_training_artifacts(
         trace_path=root_trace_path,
         include_trace=include_statistical_trace,
     )
+    if compress_trace:
+        for path in trace_outputs:
+            if Path(path).is_file():
+                compress_trace_file(Path(path))
     return {
         "artifact_layout": _artifact_layout_payload(dirs),
         "artifact_profile": artifact_profile,
@@ -7396,8 +7510,9 @@ def write_training_artifacts(
         "results_json_root": str(root_results_path),
         "timeseries_csv": str(timeseries_path),
         "timeseries_csv_root": str(root_timeseries_path) if write_root_timeseries else None,
-        "trace_csv": str(trace_path),
-        "trace_csv_root": str(root_trace_path) if write_root_trace else None,
+        "trace_csv": results["trace_csv"],
+        "trace_csv_root": results["trace_csv_root"],
+        "trace_compression": results.get("trace_compression"),
         "building_detail": building_detail_paths,
         "checkpoint_manifest": str(checkpoint_manifest_path),
         "checkpoint_manifest_root": str(root_checkpoint_manifest_path),

@@ -19,6 +19,8 @@ from citylearn_v3_training_common import (
     _citylearn_kpi_frame_rows,
     _write_markdown_table,
     ensure_project_paths,
+    open_csv_text,
+    trace_file,
     write_csv,
     write_json,
 )
@@ -76,7 +78,7 @@ def _read_json(path: Path) -> Dict[str, object]:
 
 
 def _read_csv_rows(path: Path) -> List[Dict[str, object]]:
-    with path.open(newline="", encoding="utf-8") as file:
+    with open_csv_text(path) as file:
         return [dict(row) for row in csv.DictReader(file)]
 
 
@@ -86,7 +88,7 @@ def _run_dirs_from_root(root: Path) -> List[Path]:
     for results_path in sorted(root.rglob("results.json")):
         run_dir = results_path.parent
 
-        if (run_dir / "trace.csv").is_file():
+        if trace_file(run_dir) is not None:   # SPEC-015 D-M3-70: trace.csv or trace.csv.gz
             output.append(run_dir)
 
     return output
@@ -164,7 +166,7 @@ def _action_from_trace(row: Mapping[str, object], dim: int, agent: str = "") -> 
 
 
 def _trace_step_groups(trace_path: Path) -> Iterable[List[Dict[str, object]]]:
-    with trace_path.open(newline="", encoding="utf-8") as file:
+    with open_csv_text(trace_path) as file:
         reader = csv.DictReader(file)
         current_step = None
         group: List[Dict[str, object]] = []
@@ -189,7 +191,7 @@ def _trace_step_groups(trace_path: Path) -> Iterable[List[Dict[str, object]]]:
 def _last_episode(trace_path: Path) -> Optional[int]:
     last = None
 
-    with trace_path.open(newline="", encoding="utf-8") as file:
+    with open_csv_text(trace_path) as file:
         reader = csv.DictReader(file)
 
         for row in reader:
@@ -287,13 +289,13 @@ def generate_report(
     schema_path: Optional[Path] = None,
 ) -> Dict[str, object]:
     results_path = run_dir / "results.json"
-    trace_path = run_dir / "trace.csv"
+    trace_path = trace_file(run_dir) or run_dir / "trace.csv"
 
     if not results_path.is_file():
         raise FileNotFoundError(f"Missing results.json: {results_path}")
 
     if not trace_path.is_file():
-        raise FileNotFoundError(f"Missing trace.csv: {trace_path}")
+        raise FileNotFoundError(f"Missing trace.csv or trace.csv.gz: {trace_path}")
 
     results = _read_json(results_path)
     meta = _metadata(results, run_dir)

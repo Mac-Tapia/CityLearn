@@ -292,9 +292,13 @@ def test_training_artifacts_use_data_checkpoints_and_figures_layout(tmp_path):
     figures_dir = output_dir / "figures"
     tables_dir = figures_dir / "tables"
 
-    for file_name in ["results.json", "timeseries.csv", "trace.csv", "checkpoint_manifest.json"]:
+    # SPEC-015 D-M3-70: a completed attempt keeps its trace whole, compressed, beside its compression record.
+    for file_name in ["results.json", "timeseries.csv", "trace.csv.gz", "checkpoint_manifest.json"]:
         assert (data_dir / file_name).is_file()
         assert (output_dir / file_name).is_file()
+    assert not (data_dir / "trace.csv").exists() and not (output_dir / "trace.csv").exists()
+    assert (data_dir / "trace_compression.json").is_file()
+    assert artifacts["trace_csv"].endswith("trace.csv.gz")
 
     assert artifacts["checkpoint_count"] == 1
     assert artifacts["timeseries_rows"] == 2

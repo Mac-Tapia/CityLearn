@@ -566,7 +566,7 @@ def scan_runs(output_roots: Mapping[str, Path], seed: int) -> List[Dict[str, Any
                 objective_rows = read_csv(table_path(path, "objective_kpis"))
                 results_json = (path / "data" / "results.json").is_file()
                 timeseries_csv = (path / "data" / "timeseries.csv").is_file()
-                trace_csv = (path / "data" / "trace.csv").is_file()
+                trace_csv = any((path / "data" / name).is_file() for name in ("trace.csv", "trace.csv.gz"))  # D-M3-70
                 checkpoint_manifest = (path / "data" / "checkpoint_manifest.json").is_file()
                 table_count = sum(1 for name in TABLE_NAMES if table_path(path, name).is_file())
                 has_artifacts = any([
