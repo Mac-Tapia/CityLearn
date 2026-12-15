@@ -239,7 +239,8 @@ def uncontrolled_online_ev_charging(env) -> dict:
                      [Socket(b.name, kind, i, bi) for i, (b, _, kind, bi) in enumerate(queue.chargers)],
                      params=queue.params, thresholds=queue.thresholds,
                      capacities=capacities,
-                     reserve=queue.reserve, start=start, steps=steps, gap=queue.gap, reachable=reachable)
+                     reserve=queue.reserve, start=start, steps=steps, gap=queue.gap, reachable=reachable,
+                     floors=getattr(queue, 'floors', None))
     out = {b.name: {k: np.zeros(steps) for k in ('grid_kwh', 'delivered_kwh', 'served_trip_kwh',
                                                  'unserved_trip_kwh', 'standby_loss_kwh')} for b in env.buildings}
 

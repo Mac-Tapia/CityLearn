@@ -5,6 +5,7 @@
 #   D-V6-97: carbon_ev_direct, the direct CO2 the EVs avoid, half of the CO2 axis (profile thesis_indicators_v9):
 #            tailpipe CO2 of the replaced combustion vehicle over the km of the trips the EV batteries served
 #   D-V6-125: carbon_ev_direct spread through a pending credit (cap c x d_ref per step, the rest at the last step)
+#   D-V6-135: the connection point has an import limit only; export is never limited nor penalized (owner 2026-12-15)
 """CityLearn v3 MADRL thesis reward (moved from citylearn.reward_function, 2026-11-01).
 
 Canonical dotted path: ``citylearn.v3.reward.CityLearnV3MADRLRewardFunction``.
@@ -657,36 +658,35 @@ class CityLearnV3MADRLRewardFunction(Electric_Vehicles_Reward_Function):
         return dict(self._baseline_refs)
 
     def _connection_limits(self):
-        """SPEC-016 D-V6-103: {'import_kw', 'export_kw'} of the connection point, or None (no limit): the installed
-        campaign limits, else the profile's dso_limit_kw (import only, a bare reward function)."""
+        """SPEC-016 D-V6-103: {'import_kw'} of the connection point, or None (no limit): the installed campaign
+        limit, else the profile's dso_limit_kw (a bare reward function). SPEC-016 D-V6-135 (owner 2026-12-15): no
+        export limit, the site exports every surplus kWh without a cap, so an installed export_kw is not read."""
         installed = _GRID_CONNECTION.get("limits")
         if installed:
-            return {"import_kw": installed.get("import_kw"), "export_kw": installed.get("export_kw")}
+            return {"import_kw": installed.get("import_kw"), "export_kw": None}
         limit = self.profile.get("dso_limit_kw")
         return None if limit is None else {"import_kw": float(limit), "export_kw": None}
 
     @staticmethod
     def _excess(power, limits):
-        """kW of district net power over the import limit plus kW of export over the export limit."""
+        """kW of district net power over the import limit; export is never an excess (SPEC-016 D-V6-135)."""
         power = np.asarray(power, dtype=float)
         excess = np.zeros_like(power)
         if limits.get("import_kw") is not None:
             excess = excess + np.maximum(0.0, power - float(limits["import_kw"]))
-        if limits.get("export_kw") is not None:
-            excess = excess + np.maximum(0.0, -power - float(limits["export_kw"]))
         return excess
 
     def _flex_weights(self) -> Mapping[str, float]:
         weights = dict(self.profile.get("flex_subweights") or {})
         return weights if getattr(self, "_grid_limits", None) is not None else self._without_term(weights, "dso_excess")
 
-    def grid_headroom(self) -> Tuple[Any, Any]:
-        """SPEC-016 D-V6-103: kW the last step's district power leaves to the import and to the export limit
-        (negative over the limit; None without that limit), as the agents observe it before the next step."""
+    def grid_headroom(self) -> Optional[float]:
+        """SPEC-016 D-V6-103: kW the last step's district power leaves to the import limit (negative over it; None
+        without a limit), as the agents observe it before the next step. No export headroom (D-V6-135)."""
         limits = getattr(self, "_grid_limits", None) or {}
         last = 0.0 if self._last_district_power is None else float(self._last_district_power)
-        imp, exp = limits.get("import_kw"), limits.get("export_kw")
-        return (None if imp is None else float(imp) - last, None if exp is None else float(exp) + last)
+        imp = limits.get("import_kw")
+        return None if imp is None else float(imp) - last
 
     def _hours_per_step(self) -> float:
         seconds = self._safe_float((self.env_metadata or {}).get("seconds_per_time_step"), 3600.0) or 3600.0

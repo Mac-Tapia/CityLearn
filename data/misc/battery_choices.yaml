@@ -9,7 +9,7 @@
 'PowerPlus LiFe2433P': # https://www.powerplus-energy.com.au/life-premium-specifications/
   attributes:
     capacity: 3.3
-    depth_of_discharge: 1.0
+    depth_of_discharge: 0.8 # SPEC-016 D-V6-138: 'Shut Down SoC (Recommended) 20%', https://cdn.shopify.com/s/files/1/0755/7165/9042/files/powerPlus_energy_LiFe_series_datasheet.pdf (was 1.0)
     nominal_power: 1.61
     efficiency: 0.96
     loss_coefficient: 0.0000159817 # 14 % of capacity per annum = 0.14/8760 per hourly step (was 14/8760 = 0.00159817, 100x too high; audit 2026-12-04)

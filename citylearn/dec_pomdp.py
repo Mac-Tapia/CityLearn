@@ -358,10 +358,11 @@ class CityLearnDecPOMDPEnv(ParallelEnv):
     # SPEC-016 D-V6-103 (owner 2026-12-05, 'aprender los limites'): the headroom of the last step's district power to
     # the import and export limits of the connection point (CityLearnV3MADRLRewardFunction.grid_headroom), signed
     # (negative over the limit) and in the same unit; a site without limits observes the full bound (no constraint).
+    # SPEC-016 D-V6-135 (owner 2026-12-15): import limit only; the export headroom is no longer observed.
     GRID_FIELDS = ("grid_district_net_power", "grid_day_max_abs_power", "grid_day_mean_abs_power",
-                   "grid_import_headroom", "grid_export_headroom")
+                   "grid_import_headroom")
     GRID_BOUND = 10.0
-    _GRID_SIGNED = (0, 3, 4)
+    _GRID_SIGNED = (0, 3)
 
     def _grid_bounds(self) -> Tuple[np.ndarray, np.ndarray]:
         # SPEC-016 D-V6-101, audit 2026-12-05 finding 1: normalized observations live in [0, 1] (the training adapter clips them there), so
@@ -387,9 +388,9 @@ class CityLearnDecPOMDPEnv(ParallelEnv):
         reward_function = getattr(core, "reward_function", None)
         last, day_max, day_mean = reward_function.observed_grid_state(self._next_hour())
         scale = self._flex_scale(reward_function, day_max)
-        headroom = reward_function.grid_headroom() if hasattr(reward_function, "grid_headroom") else (None, None)
+        headroom = reward_function.grid_headroom() if hasattr(reward_function, "grid_headroom") else None
         values = np.asarray([last, day_max, day_mean], dtype=np.float64) / scale
-        values = np.concatenate([values, [self.GRID_BOUND if h is None else float(h) / scale for h in headroom]])
+        values = np.concatenate([values, [self.GRID_BOUND if headroom is None else float(headroom) / scale]])
         if self._bill_normalized:
             values = values / self.GRID_BOUND
             signed = list(self._GRID_SIGNED)

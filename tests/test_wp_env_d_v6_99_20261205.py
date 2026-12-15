@@ -72,10 +72,11 @@ def test_every_agent_observes_the_connection_point_before_the_bill_fields():
             space = env.observation_space(agent)
             grid = slice(len(names) - n, len(names) - n + len(env.GRID_FIELDS))
             bound = env.GRID_BOUND
-            # D-V6-103: the two headrooms are signed; this schema has no connection limits, so they sit at the bound
-            assert space.low[grid].tolist() == [-bound, 0.0, 0.0, -bound, -bound]
-            assert space.high[grid].tolist() == [bound] * 5
-            assert observations[agent][grid].tolist() == [0.0, 0.0, 0.0, bound, bound]   # nothing has flowed at reset
+            # D-V6-103: the import headroom is signed (D-V6-135: no export headroom); this schema has no connection
+            # limit, so it sits at the bound
+            assert space.low[grid].tolist() == [-bound, 0.0, 0.0, -bound]
+            assert space.high[grid].tolist() == [bound] * 4
+            assert observations[agent][grid].tolist() == [0.0, 0.0, 0.0, bound]   # nothing has flowed at reset
         assert env.state().shape[0] == sum(observations[a].shape[0] for a in env.possible_agents) + 3
     finally:
         env.close()
@@ -109,7 +110,7 @@ def test_the_observation_replays_the_district_power_the_reward_settled():
             scale = env._flex_scale(reward, today.max())
             seen = dict(zip(names, observations[agent]))
             got = np.array([seen[f] for f in env.GRID_FIELDS[:3]], dtype=float)
-            assert [seen[f] for f in env.GRID_FIELDS[3:]] == [env.GRID_BOUND] * 2      # D-V6-103: no limits here
+            assert [seen[f] for f in env.GRID_FIELDS[3:]] == [env.GRID_BOUND]          # D-V6-103/135: no limit here
             assert got == pytest.approx(np.clip(expected / scale, [-env.GRID_BOUND, 0, 0], env.GRID_BOUND),
                                         rel=1e-5, abs=1e-6)
         assert any(h < p for p, h in zip(days, days[1:]))       # the run crossed midnight

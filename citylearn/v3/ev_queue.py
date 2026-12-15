@@ -3,6 +3,8 @@
 #   D-V6-91: waiting EVs and their pending energy per building and class (observation of the v3 layer)
 #   D-V6-92: service KPIs of the online queue (sessions, served share, wait, energy not delivered, utilization)
 #   D-V6-96: a pickup releases its bidirectional socket when full and not discharged by the agent, or at departure
+#   D-V6-134: required SOC at departure per class (``departure_soc`` of electric_vehicle_classes; absent: full);
+#   a vehicle stays parked only if its next trip leaves it at or above its recommended minimum (1 - depth_of_discharge)
 #   Audit 2026-12-05: drop before admit (M-2), arrivals table checked (M-3), utilization without the terminal step
 #   (M-1), full up to the degraded capacity (D-4), bidirectional only by a declared discharging power (D-2)
 """Online EV charging queue of the CityLearn v3 layer (SPEC-016 D-V6-90 to D-V6-92, D-V6-96).
@@ -14,12 +16,14 @@ module fills each socket's ChargerSimulation rows IN PLACE while the episode run
 
 - Plug decision at arrival (D-V6-84, online): a vehicle plugs in if its SOC on arrival is at or below its driver's
   ``plug_in_threshold_soc`` or if the next mean trip of its class would leave less than the reserve
-  (``electric_vehicle_plug_reserve_soc``); otherwise it stays parked and its trip energy adds to the next arrival.
+  (``electric_vehicle_plug_reserve_soc``, raised to the vehicle's recommended minimum 1 - depth_of_discharge by
+  D-V6-134, so no trip starts that ends below it); otherwise it stays parked and its trip energy adds to the next arrival.
 - Queue (D-V6-27, D-V6-90): FIFO by arrival per building and vehicle class; a socket serves only its class. A socket
   rests ``gap`` steps after a release (1 h, so CityLearn's KPI sees the departure, state 1 -> not 1, and the runtime
   deducts the trip of the next connection one step before it); a vehicle is never on two sockets.
 - Release (D-V6-90, D-V6-96): at the end of a step in which the connected vehicle reached the required SOC (1.0, as the
-  builder) and the agent did not discharge it (commanded energy >= 0), or at its departure. The agent's charging
+  builder, or the class ``departure_soc`` of D-V6-134: the pickup's recommended minimum plus its round trip) and the
+  agent did not discharge it (commanded energy >= 0), or at its departure. The agent's charging
   power therefore fixes when a socket frees for the next queued vehicle. A pickup released before its departure stays
   parked without a socket (``released_early``). An arrival that cannot connect before its departure is unserved.
 
@@ -50,6 +54,7 @@ def online(schema) -> bool:
 class ClassParams:
     battery_kwh: float
     session_kwh: float
+    departure_soc: Optional[float] = None    # D-V6-134: required SOC at departure; None = REQUIRED_SOC (full)
 
 
 @dataclass
@@ -91,9 +96,12 @@ class QueueCore:
     def __init__(self, sessions: List[QueueSession], sockets: List[Socket], *, params: Mapping[str, ClassParams],
                  thresholds: Mapping[str, Optional[float]], capacities: Mapping[str, float],
                  reserve: float, start: int, steps: int, gap: int = DEFAULT_GAP_STEPS,
-                 reachable: Optional[Callable[[str], float]] = None):
+                 reachable: Optional[Callable[[str], float]] = None,
+                 floors: Optional[Mapping[str, float]] = None):
         self.start, self.steps, self.gap = int(start), int(steps), int(gap)
         self.params, self.thresholds, self.capacities, self.reserve = params, thresholds, capacities, float(reserve)
+        # D-V6-134: recommended minimum SOC per vehicle (1 - depth_of_discharge); the plug reserve never below it
+        self.floors = dict(floors or {})
         # audit 2026-12-05 (D-4): highest SOC the vehicle can reach now (degraded / nominal capacity); None = 1.0
         self.reachable = reachable
         end = self.start + self.steps
@@ -105,6 +113,7 @@ class QueueCore:
         for socket in sockets:
             self.by_group.setdefault((socket.building, socket.kind), []).append(socket)
         self.waiting: Dict[Tuple[str, str], List[QueueSession]] = {}
+        self.kind_of: Dict[str, str] = {s.vehicle: s.kind for s in self.sessions}
         self.pending_trip: Dict[str, float] = {}
         self.vehicle_free_at: Dict[str, int] = {}
         self.busy: set = set()
@@ -112,12 +121,15 @@ class QueueCore:
 
     # ---- decisions ----------------------------------------------------------------------------------------
     def required_soc(self, vehicle: str) -> float:
-        """D-V6-90: the required SOC (1.0), capped by the SOC the degraded battery can reach (audit 2026-12-05, D-4:
-        Battery.charge stops at degraded_capacity, so a worn battery never met 1.0 - FULL_TOLERANCE, held its socket
-        to the departure and counted a false shortfall)."""
+        """D-V6-90: the required SOC of the vehicle's class (D-V6-134 ``departure_soc``; absent: 1.0), capped by the
+        SOC the degraded battery can reach (audit 2026-12-05, D-4: Battery.charge stops at degraded_capacity, so a
+        worn battery never met 1.0 - FULL_TOLERANCE, held its socket to the departure and counted a false
+        shortfall)."""
+        params = self.params.get(self.kind_of.get(vehicle, ''))
+        target = REQUIRED_SOC if params is None or params.departure_soc is None else float(params.departure_soc)
         if self.reachable is None:
-            return REQUIRED_SOC
-        return min(REQUIRED_SOC, float(self.reachable(vehicle)))
+            return target
+        return min(target, float(self.reachable(vehicle)))
 
     def _admit(self, c: int, soc_last: Callable[[str], float]) -> None:
         """Arrivals up to episode step ``c``: the online plug decision (D-V6-84) and the FIFO queue."""
@@ -131,13 +143,14 @@ class QueueCore:
             threshold = self.thresholds.get(s.vehicle)
             params = self.params.get(s.kind)
             if threshold is not None and params is not None:
-                next_trip_fits = soc_in - params.session_kwh/capacity >= self.reserve
+                reserve = max(self.reserve, float(self.floors.get(s.vehicle, 0.0)))
+                next_trip_fits = soc_in - params.session_kwh/capacity >= reserve
                 if soc_in > float(threshold) and next_trip_fits:
                     s.status = 'parked'
                     self.pending_trip[s.vehicle] = total
                     continue
             s.status, s.soc_in, s.trip_total_kwh = 'waiting', soc_in, total
-            s.requested_kwh = max(0.0, REQUIRED_SOC - soc_in)*capacity
+            s.requested_kwh = max(0.0, self.required_soc(s.vehicle) - soc_in)*capacity
             s.wait_from = max(s.arrival - self.start, 0)
             self.waiting.setdefault((s.building, s.kind), []).append(s)
 
@@ -221,7 +234,7 @@ class QueueCore:
 
     # ---- observation (D-V6-91) and records (D-V6-92) ------------------------------------------------------
     def queue_state(self, building: str, kind: str, t: int) -> Tuple[int, float]:
-        """Waiting arrivals (arrived at or before ``t``, not connected) and their energy to full [kWh]."""
+        """Waiting arrivals (arrived at or before ``t``, not connected) and their energy to the required SOC [kWh]."""
         limit = self.start + t
         waiting = [s for s in self.waiting.get((building, kind), ()) if s.arrival <= limit]
         incoming = [k.incoming for k in self.by_group.get((building, kind), ())
@@ -249,8 +262,25 @@ def read_arrivals(path: str, building: str) -> List[QueueSession]:
                          int(r.departure_step), float(r.trip_kwh)) for r in frame.itertuples(index=False)]
 
 
+def vehicle_floors(defs: Mapping) -> Dict[str, float]:
+    """D-V6-134: recommended minimum SOC of each vehicle, 1 - its battery depth_of_discharge (absent: 0)."""
+    floors = {}
+    for name, d in (defs or {}).items():
+        dod = (((d or {}).get('battery') or {}).get('attributes') or {}).get('depth_of_discharge')
+        floors[name] = 0.0 if dod is None else float(np.clip(1.0 - float(dod), 0.0, 1.0))
+    return floors
+
+
 def class_params(schema) -> Dict[str, ClassParams]:
-    return {str(k): ClassParams(float(v['battery_kwh']), float(v['session_kwh']))
+    def departure(v):
+        value = v.get('departure_soc')
+        if value is None:
+            return None
+        value = float(value)
+        if not 0.0 < value <= 1.0:
+            raise ValueError(f'electric_vehicle_classes departure_soc {value} outside (0, 1] (SPEC-016 D-V6-134)')
+        return value
+    return {str(k): ClassParams(float(v['battery_kwh']), float(v['session_kwh']), departure(v))
             for k, v in (schema.get('electric_vehicle_classes') or {}).items()}
 
 
@@ -304,6 +334,7 @@ class OnlineEvQueue:
         defs = schema.get('electric_vehicles_def') or {}
         self.thresholds = {name: (None if d.get('plug_in_threshold_soc') is None else float(d['plug_in_threshold_soc']))
                            for name, d in defs.items()}
+        self.floors = vehicle_floors(defs)
         self.arrivals: List[QueueSession] = []
         self.vehicles: Dict[str, set] = {}
         self.chargers: List[Tuple[object, object, str, bool]] = []      # (building, charger, class, bidirectional)
@@ -354,7 +385,7 @@ class OnlineEvQueue:
 
         self.core = QueueCore(sessions, sockets, params=self.params, thresholds=self.thresholds,
                               capacities=capacities, reserve=self.reserve, start=start, steps=steps, gap=self.gap,
-                              reachable=reachable)
+                              reachable=reachable, floors=self.floors)
         self.core.begin(self._soc_last(env, 0))
         self._write(0)
 
@@ -382,14 +413,16 @@ class OnlineEvQueue:
             sim = self.chargers[socket.index][1].charger_simulation
             s = socket.connected
             if s is not None:
-                _row(sim, t, CONNECTED, s, departure=s.departure - 1 - (start + t))
+                _row(sim, t, CONNECTED, s, departure=s.departure - 1 - (start + t),
+                     required=self.core.required_soc(s.vehicle))
                 if s.connect == t:
                     sim.electric_vehicle_trip_kwh[t] = s.trip_total_kwh
             n = socket.incoming
             if n is not None and n.connect == t + 1 and t + 1 < self.core.steps:
                 if s is None:
                     _row(sim, t, INCOMING, n, eta=0)
-                _row(sim, t + 1, CONNECTED, n, departure=n.departure - 1 - (start + t + 1))
+                _row(sim, t + 1, CONNECTED, n, departure=n.departure - 1 - (start + t + 1),
+                     required=self.core.required_soc(n.vehicle))
                 sim.electric_vehicle_trip_kwh[t + 1] = n.trip_total_kwh
 
     # ---- consumers ----------------------------------------------------------------------------------------
@@ -416,13 +449,14 @@ def _clear(sim, steps: int) -> None:
     sim.electric_vehicle_trip_kwh[:] = 0.0
 
 
-def _row(sim, t: int, state: int, s: QueueSession, *, departure: int = -1, eta: int = -1) -> None:
+def _row(sim, t: int, state: int, s: QueueSession, *, departure: int = -1, eta: int = -1,
+         required: float = REQUIRED_SOC) -> None:
     sim.electric_vehicle_charger_state[t] = state
     sim.electric_vehicle_id[t] = s.vehicle
     sim.electric_vehicle_estimated_soc_arrival[t] = s.soc_in
     if state == CONNECTED:
         sim.electric_vehicle_departure_time[t] = max(int(departure), 0)
-        sim.electric_vehicle_required_soc_departure[t] = REQUIRED_SOC
+        sim.electric_vehicle_required_soc_departure[t] = required     # D-V6-134: the class required SOC
         sim.electric_vehicle_estimated_arrival_time[t] = -1
     else:
         sim.electric_vehicle_estimated_arrival_time[t] = int(eta)

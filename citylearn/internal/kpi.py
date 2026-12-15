@@ -221,6 +221,7 @@ class CityLearnKPIService:
         departures_met = 0
         departures_within_tolerance = 0
         departure_deficit_sum = 0.0
+        departure_soc_sum = 0.0
         charge_total_kwh = 0.0
         v2g_export_total_kwh = 0.0
         tolerance = max(
@@ -267,6 +268,7 @@ class CityLearnKPIService:
                     continue
 
                 departures_total += 1
+                departure_soc_sum += actual_soc                               # D-V6-137: mean departure SOC
                 if abs(actual_soc - target_soc) <= tolerance + 1e-6:
                     departures_within_tolerance += 1
                 deficit = max(target_soc - actual_soc, 0.0)
@@ -283,6 +285,7 @@ class CityLearnKPIService:
             'departures_met': float(departures_met),
             'departures_within_tolerance': float(departures_within_tolerance),
             'departure_deficit_sum': float(departure_deficit_sum),
+            'departure_soc_sum': float(departure_soc_sum),
             'ev_departure_success_rate': success_rate,
             'ev_departure_within_tolerance_rate': within_tolerance_rate,
             'ev_departure_soc_deficit_mean': deficit_mean,
@@ -409,6 +412,69 @@ class CityLearnKPIService:
             '_bess_capacity_kwh': capacity,
             '_bess_degraded_capacity_kwh': degraded_capacity,
         }
+
+    # SPEC-016 D-V6-137 (owner 2026-12-15: 'el estado de carga no deberia bajar del recomendado de la bateria para no
+    # danar el tiempo de vida util; eso deberia ser un KPI'): battery health of the EV fleet and of the BESS.
+    SOC_FLOOR_TOLERANCE = 1e-3     # a SOC within 0.1 % of the recommended minimum counts as at it (float32 SOC)
+
+    @classmethod
+    def _hours_below_floor(cls, battery, steps: int, hours: float) -> float:
+        """Hours the battery SOC spent below its recommended minimum, 1 - depth_of_discharge (target 0)."""
+        dod = cls._to_scalar(getattr(battery, 'depth_of_discharge', 1.0), 1.0)
+        floor = 1.0 - float(np.clip(dod, 0.0, 1.0))
+        soc = np.array(getattr(battery, 'soc', [])[:steps], dtype='float64')
+        if floor <= 0.0 or soc.size == 0:
+            return 0.0
+        return float(np.count_nonzero(soc < floor - cls.SOC_FLOOR_TOLERANCE))*hours
+
+    def _battery_health_rows(self) -> List[Dict[str, object]]:
+        """D-V6-137: district battery health. EV discharge split by where it went: in each step the part of a
+        building's EV discharge that left the building (its net export, at most the discharge) is V2G, the rest V2B;
+        each over the capacity of the vehicles that used a bidirectional socket (discharge-equivalent full cycles).
+        Capacity fade of the EV fleet; hours below the recommended minimum of every EV and every BESS."""
+        env = self.env
+        hours = float(getattr(env, 'seconds_per_time_step', 3600.0) or 3600.0)/3600.0
+        v2b_kwh = v2g_kwh = 0.0
+        bidirectional = {}
+        bess_hours = 0.0
+        for building in env.buildings:
+            t_final = int(max(building.time_step, 0))
+            steps = t_final + 1
+            discharge = np.zeros(steps)
+            for charger in building.electric_vehicle_chargers or []:
+                consumption = np.array(charger.electricity_consumption[0:steps], dtype='float64')
+                discharge[:consumption.size] += np.clip(-consumption, 0.0, None)
+                if self._to_scalar(getattr(charger, 'max_discharging_power', 0.0), 0.0) > 0.0:
+                    for ev in charger.past_connected_evs[0:steps]:
+                        if ev is not None:
+                            bidirectional[ev.name] = self._to_scalar(ev.battery.capacity, 0.0)
+            net = np.array(building.net_electricity_consumption[0:steps], dtype='float64')
+            exported = np.minimum(discharge[:net.size], np.clip(-net, 0.0, None))
+            v2g_kwh += float(exported.sum())
+            v2b_kwh += float(discharge.sum() - exported.sum())
+            storage = getattr(building, 'electrical_storage', None)
+            if storage is not None and self._to_scalar(getattr(storage, 'capacity', 0.0), 0.0) > 0.0:
+                bess_hours += self._hours_below_floor(storage, steps, hours)
+        capacity = sum(bidirectional.values())
+        evs = list(getattr(env, 'electric_vehicles', None) or [])
+        steps = int(max(env.time_step, 0)) + 1
+        fades = []
+        ev_hours = 0.0
+        for ev in evs:
+            nominal = self._to_scalar(ev.battery.capacity, 0.0)
+            if nominal > 0.0:
+                degraded = self._to_scalar(getattr(ev.battery, 'degraded_capacity', nominal), nominal)
+                fades.append(float(np.clip((nominal - degraded)/nominal, 0.0, 1.0)))
+            ev_hours += self._hours_below_floor(ev.battery, steps, hours)
+        return [
+            self._metric('ev_v2b_equivalent_full_cycles', None if capacity <= 0.0 else v2b_kwh/capacity, 'District',
+                         'district'),
+            self._metric('ev_v2g_equivalent_full_cycles', None if capacity <= 0.0 else v2g_kwh/capacity, 'District',
+                         'district'),
+            self._metric('ev_capacity_fade_ratio', float(np.mean(fades)) if fades else None, 'District', 'district'),
+            self._metric('ev_hours_below_recommended_minimum', ev_hours if evs else None, 'District', 'district'),
+            self._metric('bess_hours_below_recommended_minimum', bess_hours, 'District', 'district'),
+        ]
 
     def _compute_pv_metrics(self, building) -> Dict[str, float]:
         t_final = int(max(building.time_step, 0))
@@ -691,6 +757,7 @@ class CityLearnKPIService:
         ev_departures_met = 0.0
         ev_departures_within_tolerance = 0.0
         ev_deficit_sum = 0.0
+        ev_departure_soc_sum = 0.0
         ev_charge_total = 0.0
         ev_v2g_total = 0.0
 
@@ -873,6 +940,7 @@ class CityLearnKPIService:
             ev_departures_met += ev_metrics['departures_met']
             ev_departures_within_tolerance += ev_metrics['departures_within_tolerance']
             ev_deficit_sum += ev_metrics['departure_deficit_sum']
+            ev_departure_soc_sum += ev_metrics['departure_soc_sum']
             ev_charge_total += ev_metrics['ev_charge_total_kwh']
             ev_v2g_total += ev_metrics['ev_v2g_export_total_kwh']
 
@@ -1030,7 +1098,11 @@ class CityLearnKPIService:
             self._metric('ev_departure_soc_deficit_mean', ev_deficit_mean, 'District', 'district'),
             self._metric('ev_charge_total_kwh', ev_charge_total, 'District', 'district'),
             self._metric('ev_v2g_export_total_kwh', ev_v2g_total, 'District', 'district'),
+            # D-V6-137: mean SOC at departure of the departures CityLearn detects
+            self._metric('ev_departure_soc_mean', None if ev_departures_total <= 0.0
+                         else ev_departure_soc_sum/ev_departures_total, 'District', 'district'),
         ])
+        extended_district_rows.extend(self._battery_health_rows())                 # D-V6-137
         extended_district_rows.extend(self._ev_queue_rows(None, 'district'))     # D-V6-92
         extended_district_rows.extend(self._ev_co2_rows(None, 'district', ce_c_env, ce_b_env))     # D-V6-97
 
@@ -1352,6 +1424,13 @@ class CityLearnKPIService:
             ('bess_throughput_total_kwh', 'battery', 'total', 'throughput', None, 'kwh'),
             ('bess_equivalent_full_cycles', 'battery', 'health', 'equivalent_full_cycles', None, 'count'),
             ('bess_capacity_fade_ratio', 'battery', 'health', 'capacity_fade', None, 'ratio'),
+            # D-V6-137: battery health of the EV fleet and hours below the recommended minimum
+            ('bess_hours_below_recommended_minimum', 'battery', 'health', 'below_recommended_minimum', None, 'h'),
+            ('ev_v2b_equivalent_full_cycles', 'ev', 'health', 'v2b_equivalent_full_cycles', None, 'count'),
+            ('ev_v2g_equivalent_full_cycles', 'ev', 'health', 'v2g_equivalent_full_cycles', None, 'count'),
+            ('ev_capacity_fade_ratio', 'ev', 'health', 'capacity_fade', None, 'ratio'),
+            ('ev_hours_below_recommended_minimum', 'ev', 'health', 'below_recommended_minimum', None, 'h'),
+            ('ev_departure_soc_mean', 'ev', 'performance', 'departure_soc_mean', None, 'ratio'),
             ('electrical_service_violation_total_kwh', 'electrical_service_phase', 'violations', 'energy_total', None, 'kwh'),
             ('electrical_service_violation_time_step_count', 'electrical_service_phase', 'violations', 'event', None, 'count'),
             ('phase_imbalance_ratio_average', 'electrical_service_phase', 'imbalance', 'phase_average', None, 'ratio'),

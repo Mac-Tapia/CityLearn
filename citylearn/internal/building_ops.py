@@ -1070,7 +1070,8 @@ class BuildingOpsService:
 
     def _apply_dispatch_rule(self, actions: Optional[Mapping[str, float]], electrical_storage_action: Optional[float],
                              cooling_device_action: Optional[float] = None):
-        """SPEC-016 D-V6-131: rescale the BESS and V2B actions to the powers ``citylearn.v3.dispatch.project`` allows.
+        """SPEC-016 D-V6-131/D-V6-133: rescale the BESS and V2B actions to the powers ``citylearn.v3.dispatch.project``
+        allows (in the declared peak hours the pickup may also export what the building does not take, D-V6-133).
 
         The base is every load of the step with its actions (the cooling the thermostat lets the unit deliver) minus
         the PV; the EV charge and the V2B discharge are the requests of the sockets with a connected vehicle; the
@@ -1092,10 +1093,11 @@ class BuildingOpsService:
         hours = getattr(building.energy_simulation, 'hour', None)
         hour = int(hours[t]) if hours is not None and t < len(hours) else None
         valley = dispatch.valley_flag(building._dispatch_rule, hour)
-        bess_kw, v2b_kw = dispatch.project(base_kw, charge_kw, discharge_kw, storage_kw, valley)
+        peak = dispatch.peak_flag(building._dispatch_rule, hour)
+        bess_kw, v2b_kw = dispatch.project(base_kw, charge_kw, discharge_kw, storage_kw, valley, peak)
         building._dispatch_last = {'base_kw': base_kw, 'ev_charge_kw': charge_kw, 'v2b_requested_kw': discharge_kw,
                                    'v2b_kw': v2b_kw, 'bess_requested_kw': storage_kw, 'bess_kw': bess_kw,
-                                   'valley': valley}
+                                   'valley': valley, 'peak': peak}
         if has_bess and abs(bess_kw) < abs(storage_kw) - 1e-9:
             electrical_storage_action = self._storage_action_from_power_kw(bess_kw)
         if discharge_kw > 1e-9 and v2b_kw < discharge_kw - 1e-9:
