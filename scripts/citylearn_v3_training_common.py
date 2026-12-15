@@ -7799,6 +7799,24 @@ def critic_input_description(adapter) -> Dict[str, Any]:
             "critic_extra_names": list(getattr(adapter.env, "CRITIC_EXTRA_NAMES", ()) or ())}
 
 
+EV_TYPE_CODES: Dict[str, float] = {'moto_lineal': 1/3, 'mototaxi': 2/3, 'v2g': 1.0, 'camioneta': 1.0}
+
+
+def ev_type_codes(schema_data: Mapping, agents, *, aggregated: bool) -> Dict[str, np.ndarray]:
+    """Static EV-type code per charger socket of each agent, appended after CityLearn's observations.
+
+    Encoding (already in [0, 1]): moto_lineal 1/3, mototaxi 2/3, v2g and camioneta 1.0, read from the schema
+    ``hardware.ev_type`` of each charger (an unknown or missing type counts as moto_lineal). With class-aggregated
+    charger observations (SPEC-016 D-V6-49) every agent gets none."""
+    codes = {}
+    for agent in agents:
+        chargers = {} if aggregated else (schema_data.get("buildings", {}).get(agent, {}).get("chargers", {}) or {})
+        codes[agent] = np.array([EV_TYPE_CODES.get((chargers[key].get("hardware", {}) or {}).get("ev_type",
+                                                                                        "moto_lineal"), 1/3)
+                                 for key in chargers], dtype=np.float32)
+    return codes
+
+
 class CityLearnV3BackendAdapter:
     """Common adapter around ``citylearn.v3`` for external backend launchers."""
 
@@ -7899,27 +7917,14 @@ class CityLearnV3BackendAdapter:
         # Static EV-type code observations appended after CityLearn's own observations.
         # Encoding (already normalized [0,1]): moto_lineal=1/3, mototaxi=2/3, v2g=1.0
         # One value per charger socket in the building, read from schema hardware.ev_type.
-        self._ev_type_codes_per_agent: Dict[str, np.ndarray] = {}
-        try:
-            import json as _json_mod
-            _EV_TYPE_NORM: Dict[str, float] = {'moto_lineal': 1/3, 'mototaxi': 2/3, 'v2g': 1.0, 'camioneta': 1.0}
-            _schema_data = _json_mod.loads(Path(_resolved_schema).read_text(encoding="utf-8"))
-            # SPEC-016 D-V6-49: with class-aggregated charger observations the class is in the observation
-            # names, so no per-socket type code is appended (it would bring back one value per socket).
-            _aggregated = getattr(self.env, "_charger_aggregator", None) is not None
-            for _agent in self.agents:
-                _bdata = _schema_data.get("buildings", {}).get(_agent, {})
-                _chargers = {} if _aggregated else _bdata.get("chargers", {})
-                _codes = [
-                    _EV_TYPE_NORM.get(
-                        _chargers[_k].get("hardware", {}).get("ev_type", "moto_lineal"), 1/3
-                    )
-                    for _k in _chargers.keys()
-                ]
-                self._ev_type_codes_per_agent[_agent] = np.array(_codes, dtype=np.float32)
-        except Exception:
-            for _agent in self.agents:
-                self._ev_type_codes_per_agent[_agent] = np.zeros(0, dtype=np.float32)
+        # SPEC-016 D-V6-49: with class-aggregated charger observations the class is in the observation names, so
+        # no per-socket type code is appended. Without aggregation the codes come from the schema of this run
+        # (schema_path); a schema that cannot be read raises instead of silently dropping the codes (audit
+        # 2026-12-15: the old block read an undefined name and its blanket except hid it).
+        _aggregated = getattr(self.env, "_charger_aggregator", None) is not None
+        _schema_data = {} if _aggregated else json.loads(Path(schema_path).read_text(encoding="utf-8"))
+        self._ev_type_codes_per_agent: Dict[str, np.ndarray] = ev_type_codes(_schema_data, self.agents,
+                                                                             aggregated=_aggregated)
 
         # CityLearn's own dims (before appending type codes)
         self._citylearn_observation_dims = {
