@@ -77,10 +77,11 @@ def frozen_baseline_references(refs):
         _FROZEN_BASELINE_REFERENCES["refs"] = previous
 
 
-# SPEC-016 D-V6-103 (owner 2026-12-05, «aprender los límites», «máxima demanda de 2023»): import and export limit of
-# the connection point with the public grid, kW. The campaign fits them from the design-year bills
-# (uc3m.application.dataset.grid_connection) and installs them here; a reward built inside the block keeps them and
-# its dso_excess term is active. Nothing is curtailed: the limit is a learning signal, every surplus kWh is exported.
+# SPEC-016 D-V6-103 (owner 2026-12-05, «aprender los límites», «máxima demanda de 2023»): import limit of the
+# connection point with the public grid, kW (SPEC-016 D-V6-135, owner 2026-12-15: no export limit is read). The
+# campaign fits it from the design-year bills (uc3m.application.dataset.grid_connection) and installs it here; a reward
+# built inside the block keeps it and its dso_excess term is active. Nothing is curtailed: the limit is a learning
+# signal, every surplus kWh is exported.
 _GRID_CONNECTION: dict = {"limits": None}
 
 
@@ -237,7 +238,7 @@ CITYLEARN_V3_REWARD_TERMS = {
     "daily_peak": ("flex", "peak_average", "tesis Tabla 2.1 D-VD.1 Dim1 (~553); increment of the daily max|P| (the v3 KPI definition; the fork's evaluate_v2 uses |P| too since D-V6-64, upstream CityLearn signed P)", "defined"),
     "ramp": ("flex", "ramping_average", "tesis D-VD.1 Dim2 (~558); |P(t)-P(t-1)| both directions, linear since 2026-12-04 (cap2 §2.2.8 wrote beta1*(dP)^2)", "defined"),
     "load_factor": ("flex", "one_minus_load_factor_average", "tesis D-VD.1 Dim3 (~563); exact daily increment of 1-mean|P|/max|P|", "defined"),
-    "dso_excess": ("flex", "dso_excess", "cap2.md:345-349 r^(3) beta2 term; SPEC-016 D-V6-103 (owner 2026-12-05): max(0, P - L_imp) + max(0, -P - L_exp) on the district net power, L_imp = sum of the design-year bill maximum demand (2655.5 kW in iquitos_v6_trial24), L_exp = L_imp (declared assumption), linear like the ramp (D-V6-64); not applicable without limits", "defined"),
+    "dso_excess": ("flex", "dso_excess", "cap2.md:345-349 r^(3) beta2 term; SPEC-016 D-V6-103 (owner 2026-12-05): max(0, P - L_imp) on the district net power, L_imp = sum of the design-year bill maximum demand (2655.5 kW), linear like the ramp (D-V6-64); SPEC-016 D-V6-135 (owner 2026-12-15): export is never an excess, no export limit; not applicable without a limit", "defined"),
     "carbon_net": ("carbon", "carbon_emissions_total", "tesis D-VD.2 Dim1 (~568); cap2 §2.2.8 xi*max(0,P)-xi_disp*max(0,-P), xi_disp = xi (export displaces thermal generation, D-V6-67)", "defined"),
     "carbon_delta": ("carbon", "carbon_emissions_delta", "tesis D-VD.2 Dim2 (~573); per step (P - P_baseline)*xi, baseline = CityLearn WITHOUT_STORAGE_BUT_WITH_PV", "defined"),
     "carbon_ci_import": ("carbon", "ci_weighted_consumption", "tesis D-VD.2 Dim3 (~578): CI-weighted consumption, import weighted by hourly CI, max(0,P)*xi", "defined"),
