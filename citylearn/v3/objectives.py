@@ -78,6 +78,13 @@ OE1_FLEXIBILITY_KPIS: tuple[str, ...] = (
     "battery_throughput_total",
     "battery_equivalent_full_cycles",
     "battery_capacity_fade_ratio",
+    # SPEC-016 D-V6-137: battery health of the BESS and the EVs
+    "battery_hours_below_recommended_minimum",
+    "ev_v2b_equivalent_full_cycles",
+    "ev_v2g_equivalent_full_cycles",
+    "ev_capacity_fade_ratio",
+    "ev_hours_below_recommended_minimum",
+    "ev_departure_soc_mean",
     "ev_departure_count",
     "ev_departure_met_count",
     "ev_departure_within_tolerance_count",
@@ -174,6 +181,7 @@ HIGHER_IS_BETTER: set[str] = {
     "battery_discharge_total",
     "battery_throughput_total",
     "battery_equivalent_full_cycles",
+    "ev_departure_soc_mean",  # D-V6-137
     "ev_co2_avoided_direct",  # D-V6-97
     "ev_co2_avoided_direct_baseline",
     "ev_departure_met_count",

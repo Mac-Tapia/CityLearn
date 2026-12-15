@@ -157,6 +157,25 @@ CITYLEARN_V2_KPI_GROUPS: Mapping[str, Mapping[str, tuple[str, ...]]] = {
         "battery_capacity_fade_ratio": (
             "district_battery_health_capacity_fade_ratio",
         ),
+        # SPEC-016 D-V6-137 (owner 2026-12-15): battery health of the BESS and the EVs (internal/kpi.py)
+        "battery_hours_below_recommended_minimum": (
+            "district_battery_health_below_recommended_minimum_h",
+        ),
+        "ev_v2b_equivalent_full_cycles": (
+            "district_ev_health_v2b_equivalent_full_cycles_count",
+        ),
+        "ev_v2g_equivalent_full_cycles": (
+            "district_ev_health_v2g_equivalent_full_cycles_count",
+        ),
+        "ev_capacity_fade_ratio": (
+            "district_ev_health_capacity_fade_ratio",
+        ),
+        "ev_hours_below_recommended_minimum": (
+            "district_ev_health_below_recommended_minimum_h",
+        ),
+        "ev_departure_soc_mean": (
+            "district_ev_performance_departure_soc_mean_ratio",
+        ),
         "ev_departure_count": (
             "district_ev_events_departure_count",
         ),
