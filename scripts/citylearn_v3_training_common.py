@@ -7691,12 +7691,24 @@ def _csv_read_cache(schema_path: Optional[str]):
                 cache_file = _CSV_CACHE_DIR / f"citylearn_csv_{cache_key}.pkl"
                 meta_file = cache_file.with_suffix(".meta.json")
                 _CSV_CACHE_DIR.mkdir(parents=True, exist_ok=True)
-                with cache_file.open("wb") as fh:
-                    pickle.dump(mem_cache, fh, protocol=pickle.HIGHEST_PROTOCOL)
-                meta_file.write_text(
-                    json.dumps({"key": cache_key, "ts": datetime.now(timezone.utc).isoformat()}),
-                    encoding="utf-8",
-                )
+                # SPEC-015 D-M3-72 (M-1): write to a private temporary file and move it into place, the pickle
+                # first and its meta last, so a cut never leaves a truncated pickle under the final name.
+                suffix = f".tmp{os.getpid()}"
+                tmp_cache = cache_file.with_name(cache_file.name + suffix)
+                tmp_meta = meta_file.with_name(meta_file.name + suffix)
+                try:
+                    with tmp_cache.open("wb") as fh:
+                        pickle.dump(mem_cache, fh, protocol=pickle.HIGHEST_PROTOCOL)
+                    os.replace(tmp_cache, cache_file)
+                    tmp_meta.write_text(
+                        json.dumps({"key": cache_key, "ts": datetime.now(timezone.utc).isoformat()}),
+                        encoding="utf-8",
+                    )
+                    os.replace(tmp_meta, meta_file)
+                finally:
+                    for leftover in (tmp_cache, tmp_meta):
+                        if leftover.exists():
+                            leftover.unlink()
             except Exception:
                 pass
 
@@ -8026,6 +8038,17 @@ class CityLearnV3BackendAdapter:
             agent: np.isin(np.arange(self.n_discrete_actions), rows).astype(np.float32)
             for agent, rows in self.discrete_action_rows_by_agent.items()
         }
+        if self.discrete_action_mode != "grid":
+            # SPEC-015 D-M3-72 (M-3): shared moves every axis at once and cartesian with an even number of bins has
+            # no zero level, so an agent with fewer actuators than the largest building may keep only the no-op or
+            # no row at all. Such a mode cannot train that agent: it is refused here, never run as a no-op.
+            idle = [agent for agent, rows in self.discrete_action_rows_by_agent.items()
+                    if self.action_dims[agent] > 0 and not any(np.any(table[row]) for row in rows)]
+            if idle:
+                raise ValueError(
+                    f"discrete_action_mode {self.discrete_action_mode!r} with action_bins {self.action_bins} leaves "
+                    f"{len(idle)} agent(s) ({idle[:3]}) with no discrete action that moves only its own equipment; "
+                    "use 'axis' or 'grid'")
         if self.discrete_action_mode == "grid":
             # D-M3-9: flat multi-discrete head of max equipments x levels; padded branches only take PAD_LEVEL
             self.n_discrete_actions = self.action_grid.n_actions
@@ -8473,10 +8496,12 @@ class CityLearnV3BackendAdapter:
         for agent, rows in self.discrete_action_rows_by_agent.items():
             names = self.action_names_by_agent[agent]
             entries = []
-            for row in rows:
+            for local, row in enumerate(rows):
                 moved = np.flatnonzero(table[row])
                 dim = int(moved[0]) if moved.size else None
-                entries.append({'index': int(row), 'equipment': None if dim is None else names[dim],
+                # SPEC-015 D-M3-72 (M-2): 'index' is the row of the shared table; 'local_index' is what MAAC emits.
+                entries.append({'index': int(row), 'local_index': local,
+                                'equipment': None if dim is None else names[dim],
                                 'value': 0.0 if dim is None else float(table[row, dim])})
             mapping[agent] = entries
         return mapping
@@ -8500,7 +8525,12 @@ class CityLearnV3BackendAdapter:
     def discrete_to_continuous(self, agent: str, action: object) -> np.ndarray:
         if self.discrete_action_mode == "grid":   # one level index per branch (D-M3-9)
             return self.action_grid.decode(self._agent_index_map[agent], action).astype(np.float32)
-        index = self._discrete_index(action) % self.n_discrete_actions
+        # SPEC-015 D-M3-72 (M-4): an index outside the agent's valid rows (a padded actuator, or beyond the table)
+        # is refused; a modulo used to wrap it into some other action without a word.
+        index = self._discrete_index(action)
+        if index not in self.discrete_action_rows_by_agent[agent]:
+            raise ValueError(f"{index} is not a valid discrete action of {agent} "
+                             f"(valid rows {self.discrete_action_rows_by_agent[agent]})")
         return self._continuous_action_for_agent(agent, self.discrete_action_table[index])
 
     # D-M3-33(2): BESS levels -1/-0.25/0/0.25/1 (D-V6-66) need a [-1, 1] channel; no silent fallback.
@@ -9165,6 +9195,31 @@ class CityLearnV3BackendAdapter:
             "kpis": self.env.get_kpis(),
             "kpi_frame_shape": tuple(self.env.get_kpi_frame().shape),
         }
+
+
+def open_action_map_adapter(report_candidate: Any, env_kwargs: Mapping[str, Any],
+                            factory: Any = None) -> Tuple[Any, Any]:
+    """The adapter that describes the schema's actions and the function that releases it.
+
+    In process, the runner's own adapter (released with the runner). With SubprocVecEnv the parent has no adapter, so
+    a probe adapter of the same schema is built; SPEC-015 D-M3-72 (M-1): the caller closes it as soon as it has read
+    what it needs, so a whole district no longer stays in memory for the rest of the run.
+    """
+    live = getattr(report_candidate, "adapter", None)
+    if live is not None:
+        return live, (lambda: None)
+    probe = (factory or CityLearnHARLEnv)(**dict(env_kwargs))
+    return probe.adapter, probe.close
+
+
+def probe_continuous_action_map(report_candidate: Any, env_kwargs: Mapping[str, Any],
+                                factory: Any = None) -> Tuple[Dict[str, List[Dict[str, Any]]], List[str]]:
+    """D03 action map of the schema and its agents; a probe adapter is closed once read (D-M3-72, M-1)."""
+    adapter, release = open_action_map_adapter(report_candidate, env_kwargs, factory)
+    try:
+        return adapter.continuous_action_map(), list(adapter.agents)
+    finally:
+        release()
 
 
 class CityLearnHARLEnv:

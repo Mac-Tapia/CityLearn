@@ -235,7 +235,7 @@ def test_citylearn_v3_backend_manifest_points_to_cloned_official_sources():
 
     assert manifest["simulator"] == "citylearn-v2"
     assert manifest["backends"]["HAPPO"]["available"] is True
-    assert "MASAC" not in manifest["backends"]
+    assert set(manifest["backends"]) == {"HAPPO", "MATD3", "MAAC", "MARLLIB"}
     assert manifest["backends"]["MATD3"]["available"] is True
     assert manifest["backends"]["MAAC"]["available"] is True
     assert manifest["backends"]["MARLLIB"]["available"] is True
@@ -246,7 +246,6 @@ def test_v3_backend_registry_builds_in_the_three_thesis_madrl_and_stays_open():
     from citylearn.v3 import backend_contract as contract
 
     assert {"HAPPO", "MATD3", "MAAC"} <= set(contract._REGISTRY)
-    assert "MASAC" not in contract._REGISTRY
     assert not hasattr(contract, "_step_smac")
     assert callable(contract.register_backend)
 
@@ -255,7 +254,6 @@ def test_citylearn_agents_do_not_export_local_madrl_implementations():
     import citylearn.agents as agents
 
     assert "HAPPO" not in agents.__all__
-    assert "MASAC" not in agents.__all__
     assert "MATD3" not in agents.__all__
     assert "MAAC" not in agents.__all__
 

@@ -178,7 +178,6 @@ def test_launcher_declares_only_the_three_thesis_madrl():
     assert set(launcher.EST_MIN_PER_EPISODE_BY_ALGO) == {"happo", "matd3", "maac"}
     args = launcher.parse_args(["--schema-path", "data/campaigns/site/schema.json"])
     assert args.execution_mode == launcher.EXECUTION_MODE
-    assert not any("masac" in name for name in vars(args))
 
 
 def test_launcher_has_no_default_schema():

@@ -29,6 +29,7 @@ from citylearn_v3_training_common import (
     action_semantics,
     critic_input_description,
     CityLearnHARLEnv,
+    open_action_map_adapter,
     FiniteTensorBoardWriter,
     add_common_citylearn_args,
     add_external_path,
@@ -434,9 +435,9 @@ def main() -> int:
         # NOTE: resume preload is injected via the env constructor
         # (resume_completed_episodes) so it also runs inside SubprocVecEnv workers.
         # Do NOT call preload here too — that would double-apply on DummyVecEnv.
-    # D03: the map is a property of the schema. With SubprocVecEnv the parent has no adapter,
-    # so a probe adapter of the same schema provides it.
-    map_adapter = getattr(report_candidate, "adapter", None) or CityLearnHARLEnv(
+    # D03: the map is a property of the schema. With SubprocVecEnv the parent has no adapter, so a probe adapter of
+    # the same schema provides it and is closed once read (SPEC-015 D-M3-72, M-1).
+    map_adapter, release_map_adapter = open_action_map_adapter(report_candidate, dict(
         schema_path=args.schema_path,
         scenario=args.scenario,
         seed=args.seed,
@@ -444,18 +445,25 @@ def main() -> int:
         algorithm="HAPPO",
         normalize_observations=args.normalize_observations,
         action_grid=int(getattr(args, "action_grid_levels", 0) or 0),
-    ).adapter
+    ))
+    try:
+        action_map = map_adapter.continuous_action_map()
+        map_agents = list(map_adapter.agents)
+        # WP-ALG audit M2/M5: what the critic reads and how an output becomes the simulator's action.
+        adapter_description = {**critic_input_description(map_adapter), **action_semantics("HAPPO", map_adapter)}
+    finally:
+        release_map_adapter()
+    del map_adapter
     # Joint PPO ratio of the real action (author action_aggregation 'prod'): the padded
     # outputs of every agent drive no equipment (D03) and are left out of its ratio.
-    action_map = map_adapter.continuous_action_map()
-    real_action_dimensions = apply_real_action_masks(runner, action_map, list(map_adapter.agents))
+    real_action_dimensions = apply_real_action_masks(runner, action_map, map_agents)
     # SPEC-015 D-M3-14: checkpoint every episode of a fresh or exactly resumed attempt (never of the legacy
     # heuristic resume, whose state is not exact); with one in-process environment only.
     exact_resume_info = {"resumed_from_episode": exact_offset if exact_checkpoint is not None else None,
                          "checkpoints": "per_episode", "notes": []}
     # WP-ALG item 9: policy spread of every actor after each environment episode (installed first, so the
     # checkpoint wrapper below runs it before saving the episode).
-    install_happo_episode_diagnostics(runner, output_dir, action_map, list(map_adapter.agents),
+    install_happo_episode_diagnostics(runner, output_dir, action_map, map_agents,
                                       fragments_per_episode=fragments, start_episode=exact_offset)
     if exact_checkpoint is not None:
         exact_resume_info["restored"] = install_exact_resume(runner, exact_checkpoint,
@@ -502,9 +510,7 @@ def main() -> int:
         "torch_threads": args.torch_threads,
         "share_param": algo_args["algo"]["share_param"],
         "ctde_state_type": env_args["state_type"],
-        # WP-ALG audit M2/M5: what the critic reads and how an output becomes the simulator's action.
-        **critic_input_description(map_adapter),
-        **action_semantics("HAPPO", map_adapter),
+        **adapter_description,
         "n_rollout_threads": algo_args["train"]["n_rollout_threads"],
         "actor_num_mini_batch": num_mini_batch,
         "critic_num_mini_batch": num_mini_batch,

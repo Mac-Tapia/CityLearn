@@ -237,8 +237,8 @@ def test_official_madrl_sources_are_registered_without_local_invention():
     status = official_backend_status(["HAPPO", "MATD3", "MAAC", "MARLLIB"])
 
     assert set(status) == {"HAPPO", "MATD3", "MAAC", "MARLLIB"}
-    # The thesis has exactly 3 MADRL (owner, 2026-12-03); MASAC was retired (SPEC-015 D-M3-26).
-    assert "MASAC" not in OFFICIAL_MADRL_SOURCES
+    # The thesis has exactly 3 MADRL (owner, 2026-12-03, SPEC-015 D-M3-26); MATD3_PYTORCH is the reference port of MATD3 and MARLlib the generic adapter.
+    assert set(OFFICIAL_MADRL_SOURCES) == {"HAPPO", "MATD3", "MATD3_PYTORCH", "MAAC", "MARLLIB"}
     assert OFFICIAL_MADRL_SOURCES["HAPPO"].repository_url == "https://github.com/PKU-MARL/HARL"
     assert OFFICIAL_MADRL_SOURCES["MATD3"].repository_url == "https://github.com/JohannesAck/MATD3implementation"
     assert OFFICIAL_MADRL_SOURCES["MAAC"].repository_url == "https://github.com/shariqiqbal2810/MAAC"

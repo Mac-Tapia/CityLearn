@@ -125,8 +125,8 @@ D-18.21): five stages authorized, nothing trained yet, and
   SPEC-016 D-V6-114); each building's BESS is the MicroGrids LP optimum with
   the catalog battery (PowerPlus LiFe2433P), with no design rule (D-V6-116,
   which replaces D-V6-104).
-- MADRL: HAPPO, MATD3 and MAAC in a single phase (MASAC was retired,
-  SPEC-015 D-M3-26, and is left as future work)
+- MADRL: HAPPO, MATD3 and MAAC in a single phase (a fourth algorithm was
+  retired, SPEC-015 D-M3-26, and is left as future work)
 - EV: charger loadpoints embedded in the building spaces; pickup (camioneta)
   loadpoints are bidirectional with V2G export in the 14 buildings (SPEC-016
   D-V6-63) and motorcycle/mototaxi EVs remain charge-only. The charger
