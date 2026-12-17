@@ -561,6 +561,9 @@ class CityLearnLoadingService:
         # ``dispatch_rule`` turns it on; the building entry adds its own valley hours.
         root_rule = schema.get('dispatch_rule')
         building._dispatch_rule = None if not root_rule else {**root_rule, **(building_schema.get('dispatch_rule') or {})}
+        # SPEC-016 D-V6-140: a site that declares the dispatch flow also keeps the minimum service (comfort ceiling and
+        # departure SOC, citylearn.v3.service_guard); ``service_guard: false`` in the schema turns it off.
+        building._service_guard = bool(schema.get('service_guard', bool(root_rule)))
         # Export limit of the building's connection point (kW); None = no traceable value, declared in SPEC-016.
         export_limit = schema.get('electric_vehicle_export_limit_kw')
         building._ev_export_limit_kw = None if export_limit is None else float(export_limit)

@@ -429,6 +429,11 @@ class OnlineEvQueue:
     def queue_state(self, building: str, kind: str, t: int) -> Tuple[int, float]:
         return (0, 0.0) if self.core is None else self.core.queue_state(building, kind, t)
 
+    def waiting_for(self, building: str, charger_id: str, t: int) -> bool:
+        """Whether a vehicle of the class of ``charger_id`` waits for a socket of the building (D-V6-140)."""
+        kind = next((k for b, c, k, _ in self.chargers if b.name == building and c.charger_id == charger_id), None)
+        return kind is not None and self.queue_state(building, kind, t)[0] > 0
+
     def pool(self, building: str, kind: str) -> int:
         return len({s.vehicle for s in self.arrivals if s.building == building and s.kind == kind})
 

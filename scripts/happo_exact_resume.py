@@ -61,9 +61,9 @@ run_fingerprint = episode_resume.run_fingerprint
 SMOKE_FRAGMENTS_ENV = 'MADRL_SMOKE_ALLOW_FRAGMENT_REDUCTION'
 
 
-# D-M3-31: 12 fragments of 730 steps; strict unless an explicit smoke reduction.
+# D-M3-31, D-M3-74: 40 fragments of 219 steps; strict unless an explicit smoke reduction.
 def effective_fragments(episode_time_steps: int, requested: int, *, allow_reduction: bool = False) -> int:
-    """The fragments a run uses: the requested ones, which must tile the episode (8760 / 12 = 730 in the campaign).
+    """The fragments a run uses: the requested ones, which must tile the episode (8760 / 40 = 219 in the campaign).
 
     A smoke run with a short episode (e.g. 40 steps) may use the largest divisor not above the request, but only with
     ``allow_reduction`` (launcher flag --smoke-allow-fragment-reduction or the MADRL_SMOKE_ALLOW_FRAGMENT_REDUCTION

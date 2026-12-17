@@ -469,6 +469,33 @@ class ISO13790Building(DynamicsBuilding):
         as_billed = float(self.energy_simulation.cooling_demand_without_control[t])
         return max(as_billed, (latent + max(0.0, sensible))/1000.0)
 
+    def comfort_cooling_kwh(self, above_set_point_c=None, running: bool = False) -> float:
+        """SPEC-016 D-V6-140: thermal kWh that keep the occupied air at set point + ``above_set_point_c`` (None: the
+        comfort band less the margin of ``service_guard``); 0 when the hour has no set point, no occupant or the air
+        stays under that temperature alone. ``running``: the unit is already asked to run, so the windows are closed
+        and the open-window air, which may be cooler than a closed room with little cooling, does not count."""
+        from citylearn.v3.service_guard import COMFORT_MARGIN_C, MIN_OCCUPANTS
+        d, t, sim = self.dynamics, self.time_step, self.energy_simulation
+        set_point = float(sim.indoor_dry_bulb_temperature_cooling_set_point[t])
+        occupants = float(sim.occupant_count[t]) if sim.occupant_count is not None else 0.0
+        if not set_point > 0.0 or occupants < MIN_OCCUPANTS:
+            return 0.0
+        if above_set_point_c is None:
+            band = getattr(sim, 'comfort_band', None)
+            band = float(band[t]) if band is not None and t < len(band) and np.isfinite(band[t]) and band[t] > 0 \
+                else DEFAULT_COMFORT_BAND_C
+            above_set_point_c = band - COMFORT_MARGIN_C
+        ceiling = set_point + float(above_set_point_c)
+        theta_e, phi_int, phi_sol, latent = self._drivers()
+        opened, _ = _no_cooling(d.network, d.opened_network, d.theta_m, theta_e, phi_int, phi_sol)
+        free, _ = d.network.air(d.theta_m, theta_e, phi_int, phi_sol, 0.0)
+        if opened <= ceiling and (free <= ceiling or not running):
+            return 0.0
+        probe = 10.0*d.params.a_f            # ISO 13790 C.4: the air node is affine in phi_hc
+        heated, _ = d.network.air(d.theta_m, theta_e, phi_int, phi_sol, probe)
+        sensible = max(NO_COOLING_W*1.01, probe*(free - ceiling)/(heated - free))
+        return (latent + sensible)/1000.0
+
     def update_indoor_dry_bulb_temperature(self):
         d, t = self.dynamics, self.time_step
         sim = self.energy_simulation

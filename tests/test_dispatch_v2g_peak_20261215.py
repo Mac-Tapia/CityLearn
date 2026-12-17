@@ -63,6 +63,9 @@ def _env_with_rule(tmp_path, peak_hours):
     # fixture hour column is 1-24: the clock hours 18 and 19 are the values 19 and 20
     schema['dispatch_rule'] = {'mode': dispatch.RULE, 'valley_hours': [], 'peak_hours': list(peak_hours)}
     schema['electric_vehicle_discharge_limit'] = 'physical'
+    # the physics of the flow alone: with the service guard (D-V6-140, tests/test_service_guard_20261217.py) these
+    # pickups, whose class requires a full battery at departure, would never discharge
+    schema['service_guard'] = False
     (tmp_path/'ds'/'schema.json').write_text(json.dumps(schema), encoding='utf-8')
     return CityLearnEnv(str(tmp_path/'ds'/'schema.json'), central_agent=False)
 

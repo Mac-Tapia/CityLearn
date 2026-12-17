@@ -394,6 +394,12 @@ class BuildingOpsService:
         dhw_storage_action = 0.0 if 'dhw_storage' not in building.active_actions else dhw_storage_action
         electrical_storage_action = 0.0 if 'electrical_storage' not in building.active_actions else electrical_storage_action
 
+        if getattr(building, '_service_guard', False):
+            # SPEC-016 D-V6-140 (owner 2026-12-17): the minimum service every controller acts above
+            from citylearn.v3 import service_guard
+            cooling_device_action = service_guard.cooling_action(building, cooling_device_action)
+            electric_vehicle_storage_actions = self._guard_ev_service(electric_vehicle_storage_actions)
+
         electric_vehicle_storage_actions, electrical_storage_action = self.apply_charging_constraints_to_actions(
             electric_vehicle_storage_actions,
             electrical_storage_action,
@@ -1039,6 +1045,34 @@ class BuildingOpsService:
                 factor = max(export_limit, 0.0)/discharge_kw
                 limited = {c: (a*factor if a < 0.0 else a) for c, a in limited.items()}
         return limited
+
+    def _guard_ev_service(self, actions: Optional[Mapping[str, float]]) -> Optional[Mapping[str, float]]:
+        """SPEC-016 D-V6-140: each connected vehicle reaches and keeps the SOC its departure requires."""
+        from citylearn.v3 import service_guard
+        building = self.building
+        if not actions:
+            return actions
+        queue = getattr(building, '_online_ev_queue', None)
+        t = int(building.time_step)
+        hours = float(getattr(building, 'algorithm_action_based_time_step_hours_ratio', 1.0) or 1.0)
+        guarded = dict(actions)
+        for charger in building.electric_vehicle_chargers or []:
+            cid, ev = charger.charger_id, charger.connected_electric_vehicle
+            if cid not in guarded or ev is None:
+                continue
+            required = self._safe_index(charger.charger_simulation.electric_vehicle_required_soc_departure, t, 0.0)
+            battery = ev.battery
+            soc = float(battery.soc[t - 1]) if t > 0 else float(battery.soc[0])
+            value = self._safe_scalar(guarded[cid], 0.0)
+            power = self._safe_scalar(getattr(charger, 'max_discharging_power', 0.0), 0.0)
+            spare = max(0.0, soc - required)*float(battery.capacity)
+            delivered = spare*float(charger.get_efficiency(abs(value), False))*min(
+                self._safe_scalar(getattr(battery, 'efficiency', 1.0), 1.0) or 1.0, 1.0) if value < 0.0 else 0.0
+            waiting = value < 0.0 and queue is not None and queue.waiting_for(building.name, cid, t)
+            guarded[cid] = service_guard.ev_action(
+                value, soc=soc, required_soc=required, waiting=waiting,
+                discharge_limit=-delivered/(power*hours) if power > 0.0 else 0.0)
+        return guarded
 
     def _cap_ev_discharge_to_demand(self, actions: Optional[Mapping[str, float]],
                                     electrical_storage_action: Optional[float],

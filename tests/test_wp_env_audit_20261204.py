@@ -253,6 +253,7 @@ def _one_building_env(building='Building_2', steps=240, mode='physical'):
     schema['simulation_end_time_step'] = steps - 1
     schema['episode_time_steps'] = steps
     schema['electric_vehicle_discharge_limit'] = mode
+    schema['service_guard'] = False         # the physics alone, without the minimum service of D-V6-140
     return CityLearnEnv(schema, central_agent=False)
 
 
